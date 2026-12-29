@@ -1,0 +1,111 @@
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: zj
+    binary: zj
+    main: ./cmd/zj
+    env:
+      - CGO_ENABLED=0
+      - GOEXPERIMENT=simd
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    ids: [zj]
+    name_template: "zj_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - SECURITY.md
+      - CHANGELOG.md
+      - docs/pareto.svg
+
+checksum:
+  name_template: "checksums.txt"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: github
+  sort: asc
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\(.+\))??!?:.+$'
+      order: 0
+    - title: Fixes
+      regexp: '^.*?fix(\(.+\))??!?:.+$'
+      order: 1
+    - title: Others
+      order: 999
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+      - "Merge branch"
+
+release:
+  prerelease: auto
+  header: |
+    Multi-core SIMD JSON, JSONL, CSV, & TSV query, filter, projection, and vectorized analytics engine in pure Go — zero external dependencies, built with `GOEXPERIMENT=simd` (ARM64 NEON / AMD64 AVX2).
+
+    **Release highlights:** [CHANGELOG.md](https://github.com/townsendmerino/zj/blob/main/CHANGELOG.md)
+
+    **Install / upgrade (`{{ .Tag }}`)**
+    ```bash
+    brew install --cask townsendmerino/tap/zj                 # macOS / Linux (stable releases)
+    scoop install zj                                          # Windows (stable releases; after: scoop bucket add townsendmerino https://github.com/townsendmerino/scoop-bucket)
+    GOEXPERIMENT=simd go install github.com/townsendmerino/zj/cmd/zj@{{ .Tag }}
+    go get github.com/townsendmerino/zj@{{ .Tag }}
+    ```
+  footer: |
+    **Full changelog:** https://github.com/townsendmerino/zj/blob/main/CHANGELOG.md
+
+homebrew_casks:
+  - name: zj
+    binaries:
+      - zj
+    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
+    repository:
+      owner: townsendmerino
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/townsendmerino/zj"
+    description: "Multi-core SIMD JSON, JSONL, CSV, and TSV query and vectorized analytics engine in pure Go"
+    license: "Apache-2.0"
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/zj"]
+          end
+
+scoops:
+  - name: zj
+    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
+    repository:
+      owner: townsendmerino
+      name: scoop-bucket
+      branch: main
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    directory: bucket
+    homepage: "https://github.com/townsendmerino/zj"
+    description: "Multi-core SIMD JSON, JSONL, CSV, and TSV query and vectorized analytics engine in pure Go"
+    license: Apache-2.0

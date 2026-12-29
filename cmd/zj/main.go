@@ -1,0 +1,367 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/signal"
+	"runtime"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/townsendmerino/zj"
+)
+
+var version = ""
+
+func resolvedVersion() string {
+	if version != "" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	var (
+		rawOut     bool
+		compact    = true
+		nullInput  bool
+		strict     bool
+		csvHeader  = true
+		showStats  bool
+		workers    = runtime.GOMAXPROCS(0)
+		format     = zj.FormatAuto
+		maxMem     int64
+		positional []string
+	)
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			positional = append(positional, a)
+			continue
+		}
+		switch a {
+		case "-h", "--help":
+			printUsage(stdout)
+			return 0
+		case "-V", "--version":
+			fmt.Fprintf(stdout, "zj %s (%s, simd=%v)\n", resolvedVersion(), runtime.Version(), zj.SIMDEnabled())
+			return 0
+		case "-r", "--raw-output":
+			rawOut = true
+		case "-c", "--compact-output":
+			compact = true
+		case "-n", "--null-input":
+			nullInput = true
+		case "--strict":
+			strict = true
+		case "--csv":
+			format = zj.FormatCSV
+		case "--tsv":
+			format = zj.FormatTSV
+		case "--json", "--jsonl":
+			format = zj.FormatJSONL
+		case "--no-header":
+			csvHeader = false
+		case "--stats":
+			showStats = true
+		case "-j", "--jobs":
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "zj: -j requires a worker count")
+				return 2
+			}
+			i++
+			v, err := strconv.Atoi(args[i])
+			if err != nil || v < 1 {
+				fmt.Fprintf(stderr, "zj: invalid worker count %q\n", args[i])
+				return 2
+			}
+			workers = v
+		case "--max-memory":
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "zj: --max-memory requires a byte size (e.g. 256M)")
+				return 2
+			}
+			i++
+			v, err := parseByteSize(args[i])
+			if err != nil || v <= 0 {
+				fmt.Fprintf(stderr, "zj: invalid --max-memory %q\n", args[i])
+				return 2
+			}
+			maxMem = v
+		default:
+			if strings.HasPrefix(a, "-j") && len(a) > 2 {
+				v, err := strconv.Atoi(a[2:])
+				if err != nil || v < 1 {
+					fmt.Fprintf(stderr, "zj: invalid worker count %q\n", a[2:])
+					return 2
+				}
+				workers = v
+				continue
+			}
+			// Handle short combined flags like `-rc`
+			if len(a) > 2 && a[0] == '-' && a[1] != '-' {
+				okCombined := true
+				for _, ch := range a[1:] {
+					switch ch {
+					case 'r':
+						rawOut = true
+					case 'c':
+						compact = true
+					case 'n':
+						nullInput = true
+					default:
+						okCombined = false
+					}
+				}
+				if okCombined {
+					continue
+				}
+			}
+			fmt.Fprintf(stderr, "zj: unknown flag %q\n", a)
+			return 2
+		}
+	}
+
+	queryStr := "."
+	var files []string
+	if len(positional) > 0 {
+		queryStr = positional[0]
+		files = positional[1:]
+	}
+
+	q, err := zj.Compile(queryStr)
+	if err != nil {
+		fmt.Fprintf(stderr, "zj: %v\n", err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	bw := bufio.NewWriterSize(stdout, 256<<10)
+	var totalStats zj.Stats
+	t0 := time.Now()
+
+	baseOpts := []zj.Option{
+		zj.WithContext(ctx),
+		zj.WithWorkers(workers),
+		zj.WithRawOutput(rawOut),
+		zj.WithCompact(compact),
+		zj.WithNullInput(nullInput),
+		zj.WithCSVHeader(csvHeader),
+		zj.WithStrict(strict),
+		zj.WithMaxMemory(maxMem),
+	}
+
+	if nullInput || len(files) == 0 {
+		var st zj.Stats
+		opts := append(slicesClone(baseOpts), zj.WithFormat(format), zj.WithStats(&st))
+		if err := execInterruptibleReader(ctx, stdin, q, bw, opts); err != nil {
+			return reportErr(stderr, err)
+		}
+		addStats(&totalStats, &st)
+	} else {
+		for _, path := range files {
+			var st zj.Stats
+			fFmt := format
+			if fFmt == zj.FormatAuto {
+				lower := strings.ToLower(path)
+				if strings.HasSuffix(lower, ".csv") {
+					fFmt = zj.FormatCSV
+				} else if strings.HasSuffix(lower, ".tsv") {
+					fFmt = zj.FormatTSV
+				}
+			}
+			opts := append(slicesClone(baseOpts), zj.WithFormat(fFmt), zj.WithStats(&st))
+			if path == "-" {
+				if err := execInterruptibleReader(ctx, stdin, q, bw, opts); err != nil {
+					return reportErr(stderr, err)
+				}
+				addStats(&totalStats, &st)
+				continue
+			}
+			if err := execOneFile(q, path, bw, opts, maxMem); err != nil {
+				_ = bw.Flush()
+				return reportErr(stderr, err)
+			}
+			addStats(&totalStats, &st)
+		}
+	}
+
+	if err := bw.Flush(); err != nil {
+		return reportErr(stderr, err)
+	}
+
+	if showStats {
+		dt := time.Since(t0)
+		mbps := 0.0
+		if dt > 0 {
+			mbps = (float64(totalStats.BytesRead) / (1024 * 1024)) / dt.Seconds()
+		}
+		fmt.Fprintf(stderr, "zj: %d records -> %d out | %.2f MiB in %s (%.1f MiB/s, workers=%d, simd=%v)\n",
+			totalStats.RecordsRead, totalStats.RecordsEmitted,
+			float64(totalStats.BytesRead)/(1024*1024), dt.Round(100*time.Microsecond), mbps, workers, zj.SIMDEnabled())
+	}
+	return 0
+}
+
+type lockedCancelWriter struct {
+	mu     sync.Mutex
+	w      *bufio.Writer
+	closed bool
+}
+
+func (lw *lockedCancelWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	if lw.closed {
+		return 0, context.Canceled
+	}
+	return lw.w.Write(p)
+}
+
+func (lw *lockedCancelWriter) closeAndFlush() error {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	lw.closed = true
+	return lw.w.Flush()
+}
+
+func execInterruptibleReader(ctx context.Context, r io.Reader, q *zj.Query, bw *bufio.Writer, opts []zj.Option) error {
+	if r != os.Stdin {
+		return q.ExecuteStream(r, bw, opts...)
+	}
+	lw := &lockedCancelWriter{w: bw}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- q.ExecuteStream(r, lw, opts...)
+	}()
+	select {
+	case err := <-errCh:
+		_ = lw.closeAndFlush()
+		return err
+	case <-ctx.Done():
+		_ = lw.closeAndFlush()
+		return ctx.Err()
+	}
+}
+
+func execOneFile(q *zj.Query, path string, w io.Writer, opts []zj.Option, maxMem int64) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err == nil && fi.Mode().IsRegular() {
+		sz := fi.Size()
+		if sz == 0 {
+			return q.ExecuteBytes(nil, w, opts...)
+		}
+		if maxMem == 0 || sz <= maxMem {
+			if mapped, unmap, ok := tryMmapFile(f, sz); ok {
+				defer unmap()
+				mOpts := append(slicesClone(opts), zj.WithFaultSafe(true))
+				return q.ExecuteBytes(mapped, w, mOpts...)
+			}
+			if sz < mmapThreshold {
+				buf := make([]byte, sz)
+				n, rerr := io.ReadFull(f, buf)
+				if rerr == nil || errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+					return q.ExecuteBytes(buf[:n], w, opts...)
+				}
+			}
+		}
+	}
+	return q.ExecuteStream(f, w, opts...)
+}
+
+func addStats(dst, src *zj.Stats) {
+	dst.BytesRead += src.BytesRead
+	dst.RecordsRead += src.RecordsRead
+	dst.RecordsEmitted += src.RecordsEmitted
+}
+
+func slicesClone(s []zj.Option) []zj.Option {
+	out := make([]zj.Option, len(s), len(s)+2)
+	copy(out, s)
+	return out
+}
+
+func reportErr(stderr io.Writer, err error) int {
+	if errors.Is(err, context.Canceled) {
+		return 130
+	}
+	fmt.Fprintf(stderr, "zj: %v\n", err)
+	return 1
+}
+
+func parseByteSize(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty size")
+	}
+	mult := int64(1)
+	upper := strings.ToUpper(s)
+	switch {
+	case strings.HasSuffix(upper, "GIB"), strings.HasSuffix(upper, "GB"), strings.HasSuffix(upper, "G"):
+		mult = 1 << 30
+		s = strings.TrimRight(s, "gGiIbB")
+	case strings.HasSuffix(upper, "MIB"), strings.HasSuffix(upper, "MB"), strings.HasSuffix(upper, "M"):
+		mult = 1 << 20
+		s = strings.TrimRight(s, "mMiIbB")
+	case strings.HasSuffix(upper, "KIB"), strings.HasSuffix(upper, "KB"), strings.HasSuffix(upper, "K"):
+		mult = 1 << 10
+		s = strings.TrimRight(s, "kKiIbB")
+	case strings.HasSuffix(upper, "B"):
+		s = strings.TrimRight(s, "bB")
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil || v <= 0 || v > math.MaxInt64/mult {
+		return 0, fmt.Errorf("invalid byte size")
+	}
+	return v * mult, nil
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage: zj [flags] [query] [files...]
+
+Multi-core SIMD JSON, JSONL, CSV, and TSV query & analytics engine.
+
+Flags:
+  -r, --raw-output       Output raw unquoted strings (jq -r)
+  -c, --compact-output   Compact single-line JSON output (default true)
+  -n, --null-input       Evaluate query once with null input (jq -n)
+      --csv              Parse input as RFC-4180 CSV (header row enabled by default)
+      --tsv              Parse input as TSV (header row enabled by default)
+      --no-header        Treat row 1 of CSV/TSV as data ($1, $2, ...)
+      --strict           Fail on malformed JSON records instead of skipping
+  -j, --jobs N           Worker goroutines (default GOMAXPROCS)
+      --max-memory SIZE  Memory ceiling (e.g. 128M, 1G)
+      --stats            Print throughput summary to stderr
+  -V, --version          Print version and hardware SIMD status
+  -h, --help             Show this help
+`)
+}
