@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -318,6 +319,9 @@ func TestReservoirQuantileAndMemoryLimitAndContext(t *testing.T) {
 func TestCLIAndMmapFastPath(t *testing.T) {
 	tmp := t.TempDir()
 	bin := filepath.Join(tmp, "zj")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	buildCmd := exec.Command("go", "build", "-o", bin, "./cmd/zj")
 	buildCmd.Env = append(os.Environ(), "GOWORK=off")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
