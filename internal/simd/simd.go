@@ -18,6 +18,21 @@ type BlockMasks struct {
 	Commas   uint64 // ',' (0x2C) or custom field delimiter (e.g. '\t')
 }
 
+// CSVMasks holds the 3 structural lane bitmasks needed by RFC-4180 CSV and TSV scanners.
+type CSVMasks struct {
+	Quotes   uint64 // '"' (0x22)
+	Newlines uint64 // '\n' (0x0A)
+	Delims   uint64 // ',' or custom field delimiter
+}
+
+// SkipMasks holds the 4 structural lane bitmasks needed to skip balanced JSON containers.
+type SkipMasks struct {
+	Quotes uint64 // '"' (0x22)
+	Backsl uint64 // '\\' (0x5C)
+	Open   uint64 // '{' (0x7B) or '[' (0x5B)
+	Close  uint64 // '}' (0x7D) or ']' (0x5D)
+}
+
 // ScanState carries quote-parity, odd-backslash, and RFC-4180 CSV cell-start state across consecutive 64-byte blocks.
 type ScanState struct {
 	PrevInString uint64 // 0x0000000000000000 or 0xFFFFFFFFFFFFFFFF
@@ -27,26 +42,22 @@ type ScanState struct {
 }
 
 // ResolveEscaped computes the bitmask of byte positions inside a 64-byte block that are escaped
-// by an odd run of preceding backslashes, updating state.PrevEscaped for the next block.
+// by an odd run of preceding backslashes in O(1) branchless carry arithmetic, updating state.PrevEscaped.
 func ResolveEscaped(backsl uint64, state *ScanState) uint64 {
 	if (backsl | state.PrevEscaped) == 0 {
 		return 0
 	}
-	escaped := state.PrevEscaped
-	rem := backsl &^ escaped
-	var nextEsc uint64
-	for rem != 0 {
-		pos := bits.TrailingZeros64(rem)
-		if pos == 63 {
-			nextEsc = 1
-			break
-		}
-		escaped |= uint64(1) << (pos + 1)
-		// Clear both pos and pos+1: if pos+1 is itself a backslash, it is escaped and cannot escape pos+2.
-		rem &^= uint64(3) << pos
-	}
-	state.PrevEscaped = nextEsc
-	return escaped
+	const (
+		evenBits = 0x5555555555555555
+		oddBits  = 0xAAAAAAAAAAAAAAAA
+	)
+	prev := state.PrevEscaped
+	b := backsl &^ prev
+	starts := b &^ (b << 1)
+	evenSum, _ := bits.Add64(b, starts&evenBits, 0)
+	oddSum, oddCarry := bits.Add64(b, starts&oddBits, 0)
+	state.PrevEscaped = oddCarry
+	return prev | ((evenSum ^ b) & oddBits) | ((oddSum ^ b) & evenBits)
 }
 
 // PrefixXOR64 computes the cumulative bitwise prefix XOR across all 64 bits of x.
@@ -70,28 +81,70 @@ func ResolveJSONBlock(m BlockMasks, state *ScanState) (inStr, open, closeB, colo
 	return inStr, m.Open & notStr, m.Close & notStr, m.Colons & notStr, m.Commas & notStr, m.Newlines & notStr
 }
 
-// ResolveCSVBlockBytes resolves RFC-4180 cell-start quote parity (ignoring stray quotes inside
-// unquoted cells such as `5" nail`) and returns unquoted field delimiters and record newlines.
+// ResolveSkipBlock resolves escaped quotes and returns the active in-string mask plus unquoted open/close masks.
+func ResolveSkipBlock(m SkipMasks, state *ScanState) (inStr, open, closeB uint64) {
+	esc := ResolveEscaped(m.Backsl, state)
+	q := m.Quotes &^ esc
+	inStr = PrefixXOR64(q) ^ state.PrevInString
+	state.PrevInString = uint64(int64(inStr) >> 63)
+	notStr := ^inStr
+	return inStr, m.Open & notStr, m.Close & notStr
+}
+
+// ResolveCSVBlockBytes resolves RFC-4180 cell-start quote parity from a full BlockMasks struct.
 func ResolveCSVBlockBytes(raw []byte, m BlockMasks, delim byte, state *ScanState) (inStr, delims, newlines uint64) {
+	return ResolveCSVMasks(raw, CSVMasks{Quotes: m.Quotes, Newlines: m.Newlines, Delims: m.Commas}, delim, state)
+}
+
+// ResolveCSVMasks resolves RFC-4180 cell-start quote parity (ignoring stray quotes inside
+// unquoted cells such as `5" nail`) and returns unquoted field delimiters and record newlines.
+func ResolveCSVMasks(raw []byte, m CSVMasks, delim byte, state *ScanState) (inStr, delims, newlines uint64) {
 	n := len(raw)
 	if n == 0 {
 		return 0, 0, 0
 	}
-	// Fast vector path 1: currently outside quotes and zero '"' bytes appear in this block!
 	if state.PrevInString == 0 && m.Quotes == 0 {
 		state.pendingQuote = false
-		delims = m.Commas
+		delims = m.Delims
 		newlines = m.Newlines
-		last := raw[n-1]
-		state.NotCellStart = !(last == delim || last == '\n' || last == '\r')
+		for k := n - 1; k >= 0; k-- {
+			c := raw[k]
+			if c == '\r' {
+				continue
+			}
+			state.NotCellStart = !(c == delim || c == '\n')
+			break
+		}
 		return 0, delims, newlines
 	}
-	// Fast vector path 2: currently inside a quoted field and zero '"' bytes appear in this block!
 	if state.PrevInString != 0 && m.Quotes == 0 {
+		if n < 64 {
+			return ^uint64(0) >> uint(64-n), 0, 0
+		}
 		return ^uint64(0), 0, 0
 	}
 
-	// Exact RFC-4180 cell-start quote state machine across this <=64B block:
+	// Branchless PrefixXOR64 fast path for clean 64B RFC-4180 blocks: verifies every 0->1 quote
+	// transition sits at cell-start or doubled-quote position, falling back to scalar on stray mid-field quotes.
+	if n == 64 && raw[63] != '\r' && delim != '"' {
+		candInStr := PrefixXOR64(m.Quotes) ^ state.PrevInString
+		openQ := m.Quotes & candInStr
+		closeQ := m.Quotes &^ candInStr
+		dCand := m.Delims &^ candInStr
+		nlCand := m.Newlines &^ candInStr
+		var validOpen uint64
+		if state.PrevInString == 0 && (!state.NotCellStart || state.pendingQuote) {
+			validOpen = 1
+		}
+		validOpen |= (dCand | nlCand | closeQ) << 1
+		if (openQ &^ validOpen) == 0 {
+			state.PrevInString = uint64(int64(candInStr) >> 63)
+			state.pendingQuote = (closeQ >> 63) != 0
+			state.NotCellStart = ((dCand | nlCand) >> 63) == 0
+			return candInStr, dCand, nlCand
+		}
+	}
+
 	inQ := state.PrevInString != 0
 	atStart := !state.NotCellStart
 	for i := 0; i < n; i++ {
@@ -99,9 +152,6 @@ func ResolveCSVBlockBytes(raw []byte, m BlockMasks, delim byte, state *ScanState
 		bit := uint64(1) << uint(i)
 		if inQ {
 			if c == '"' {
-				// If next byte in same block is '"', consume doubled escape "" in one step;
-				// if '"' sits at byte n-1, flip inQ=false and atStart=false (if next block starts with '"',
-				// Wait: if "" straddles block boundary n-1 and 0, inQ becomes false with PendingCloseQuote!).
 				inQ = false
 				atStart = false
 				state.pendingQuote = true
@@ -113,7 +163,6 @@ func ResolveCSVBlockBytes(raw []byte, m BlockMasks, delim byte, state *ScanState
 		if state.pendingQuote {
 			state.pendingQuote = false
 			if c == '"' {
-				// Second '"' of a block-straddling "" escape: stay inside quoted cell!
 				inQ = true
 				inStr |= bit
 				continue
@@ -172,19 +221,83 @@ func ClassifyTail(b []byte, delim byte) BlockMasks {
 	return m
 }
 
+// ClassifyCSVTail classifies a CSV/TSV tail slice shorter than 64 bytes.
+func ClassifyCSVTail(b []byte, delim byte) CSVMasks {
+	var m CSVMasks
+	for i, c := range b {
+		bit := uint64(1) << uint(i)
+		if c == '"' {
+			m.Quotes |= bit
+		} else if c == '\n' {
+			m.Newlines |= bit
+		}
+		if c == delim {
+			m.Delims |= bit
+		}
+	}
+	return m
+}
+
+// ClassifySkipTail classifies a JSON container-skip tail slice shorter than 64 bytes.
+func ClassifySkipTail(b []byte) SkipMasks {
+	var m SkipMasks
+	for i, c := range b {
+		bit := uint64(1) << uint(i)
+		switch c {
+		case '"':
+			m.Quotes |= bit
+		case '\\':
+			m.Backsl |= bit
+		case '{', '[':
+			m.Open |= bit
+		case '}', ']':
+			m.Close |= bit
+		}
+	}
+	return m
+}
+
 func classifySWAR64(p *[64]byte, delim byte) BlockMasks {
 	var m BlockMasks
 	bDelim := uint64(delim) * 0x0101010101010101
 	for blk := range 8 {
 		w := binary.LittleEndian.Uint64(p[blk*8:])
+		wFold := w | 0x2020202020202020
 		shift := uint(blk * 8)
 		m.Quotes |= uint64(swarEqMask8(w, 0x2222222222222222)) << shift
 		m.Backsl |= uint64(swarEqMask8(w, 0x5C5C5C5C5C5C5C5C)) << shift
 		m.Newlines |= uint64(swarEqMask8(w, 0x0A0A0A0A0A0A0A0A)) << shift
-		m.Open |= uint64(swarEqMask8(w, 0x7B7B7B7B7B7B7B7B)|swarEqMask8(w, 0x5B5B5B5B5B5B5B5B)) << shift
-		m.Close |= uint64(swarEqMask8(w, 0x7D7D7D7D7D7D7D7D)|swarEqMask8(w, 0x5D5D5D5D5D5D5D5D)) << shift
+		m.Open |= uint64(swarEqMask8(wFold, 0x7B7B7B7B7B7B7B7B)) << shift
+		m.Close |= uint64(swarEqMask8(wFold, 0x7D7D7D7D7D7D7D7D)) << shift
 		m.Colons |= uint64(swarEqMask8(w, 0x3A3A3A3A3A3A3A3A)) << shift
 		m.Commas |= uint64(swarEqMask8(w, bDelim)) << shift
+	}
+	return m
+}
+
+func classifyCSVSWAR64(p *[64]byte, delim byte) CSVMasks {
+	var m CSVMasks
+	bDelim := uint64(delim) * 0x0101010101010101
+	for blk := range 8 {
+		w := binary.LittleEndian.Uint64(p[blk*8:])
+		shift := uint(blk * 8)
+		m.Quotes |= uint64(swarEqMask8(w, 0x2222222222222222)) << shift
+		m.Newlines |= uint64(swarEqMask8(w, 0x0A0A0A0A0A0A0A0A)) << shift
+		m.Delims |= uint64(swarEqMask8(w, bDelim)) << shift
+	}
+	return m
+}
+
+func classifySkipSWAR64(p *[64]byte) SkipMasks {
+	var m SkipMasks
+	for blk := range 8 {
+		w := binary.LittleEndian.Uint64(p[blk*8:])
+		wFold := w | 0x2020202020202020
+		shift := uint(blk * 8)
+		m.Quotes |= uint64(swarEqMask8(w, 0x2222222222222222)) << shift
+		m.Backsl |= uint64(swarEqMask8(w, 0x5C5C5C5C5C5C5C5C)) << shift
+		m.Open |= uint64(swarEqMask8(wFold, 0x7B7B7B7B7B7B7B7B)) << shift
+		m.Close |= uint64(swarEqMask8(wFold, 0x7D7D7D7D7D7D7D7D)) << shift
 	}
 	return m
 }

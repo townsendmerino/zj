@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Performance & Memory
+- **3.07–3.68 GiB/s end-to-end throughput (`65–115×` faster than `jq`, `70.8×` faster than `awk`) & 85% lower Peak RSS (`15.7–26.0 MiB`):** Added `Query.ExecuteReaderAt` parallel lock-free `pread` `1 MiB` recycled worker ring as the default `cmd/zj` file engine (with opt-in `--mmap`) plus `workers+2` recycled chunk buffers in `ExecuteStream`, keeping Peak RSS constant across `100 MiB` to `100 GiB` files and pipes.
+- **2.89× faster CSV / TSV engine (`1.06 → 3.07 GiB/s`):** Added quote-free `IndexByte('"')` leap shard cutting, 12-instruction branchless `PrefixXOR64` quoted-CSV block resolution, 3-mask `ClassifyCSVBlock64` (`6.85 GB/s`/core), pre-bound `[64]int32` column slots, and single-pass cell extraction with early `maxNeededCol` cutoff.
+- **Fused projections & SIMD / SWAR hot-path overhaul (`value.go`, `query.go`, `internal/simd`):** Replaced 28 ARM64 NEON `ADDV`+`UMOV` reductions with pairwise `UZP1`/`UZP2` bit-packing, added branchless odd/even carry `ResolveEscaped`, compile-time `[...] | @tsv`/`@csv` stage fusion, pre-baked `{"key":` prefixes with direct `*out` emission, inline 8-byte SWAR `scanString` & `rootLenMask`, lazy single-pass `zj.Get*` (`5.46 GB/s`/core, `0` allocs), Clinger-exact `10^22` zero-alloc float parsing, per-worker open-addressed `strGroups`/`numGroups` with Vitter Algorithm L geometric reservoir skip + 3-way introselect, and 32-byte `noscan` `sortEntry` keys.
+
 ## [v0.1.0] - 2026-12-29
 
 ### Features

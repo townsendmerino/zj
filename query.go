@@ -19,18 +19,22 @@ type rootTableEntry struct {
 // Query represents a compiled, immutable, goroutine-safe jq-compatible filter, projection,
 // and vectorized aggregation pipeline.
 type Query struct {
-	src          string
-	stages       []stage
-	elemSubQuery *Query           // pre-compiled immutable sub-pipeline for top-level `[...]` with leading `.[]`
-	rootKeys     []string         // deduplicated root object keys referenced across record stages
-	rootKeyIdx   map[string]int   // key -> slot index 0..len(rootKeys)-1 (<= 64)
-	rootTable    []rootTableEntry // flat open-addressed O(1) root key table (power-of-2 size)
-	rootMask     uint32
-	wantMask     uint64 // (1<<len(rootKeys))-1 bitmask of all bound root slots
-	filterSlot   uint64 // bitmask of root slots required by a leading select(...) stage!
-	hasLeadSel   bool   // stages[0] is stageSelect depending only on root slots
-	hasAgg       bool   // pipeline includes an aggregation / group_by / sort_by / reverse / limit reducer
-	csvNeedsRoot bool   // true if any stage or terminal output inspects whole-row identity `.` on CSV/TSV inputs
+	src               string
+	stages            []stage
+	elemSubQuery      *Query           // pre-compiled immutable sub-pipeline for top-level `[...]` with leading `.[]`
+	rootKeys          []string         // deduplicated root object keys referenced across record stages
+	rootKeyIdx        map[string]int   // key -> slot index 0..len(rootKeys)-1 (<= 64)
+	rootTable         []rootTableEntry // flat open-addressed O(1) root key table (power-of-2 size)
+	rootMask          uint32
+	rootLenMask       uint64 // bit L set when at least one root key has len == L (< 64)
+	wantMask          uint64 // (1<<len(rootKeys))-1 bitmask of all bound root slots
+	filterSlot        uint64 // bitmask of root slots required by a leading select(...) stage
+	maxDollarCol      int    // highest 0-based $N column index referenced on root (-1 if none)
+	hasLongRootKey    bool   // true if any root key has len >= 64
+	hasUnboundRootKey bool   // true if > 64 distinct root keys exist
+	hasLeadSel        bool   // stages[0] is stageSelect depending only on root slots
+	hasAgg            bool   // pipeline includes an aggregation / group_by / sort_by / reverse / limit reducer
+	csvNeedsRoot      bool   // true if any stage or terminal output inspects whole-row identity `.` on CSV/TSV inputs
 }
 
 type stageKind uint8
@@ -49,13 +53,14 @@ const (
 )
 
 type stage struct {
-	kind      stageKind
-	expr      *exprNode
-	aggSpecs  []aggFieldSpec // for stageAgg or stageGroupBy
-	aggSingle aggOp          // when stageAgg emits a scalar (e.g. "count", "sum(.bytes)", "p99(.ms)")
-	aggExpr   *exprNode
-	sortDesc  bool
-	limitN    int
+	kind            stageKind
+	expr            *exprNode // also holds fused exprArray when stageFormatTSV / stageFormatCSV follows [...]
+	aggSpecs        []aggFieldSpec
+	distinctAggArgs []*exprNode
+	aggSingle       aggOp
+	aggExpr         *exprNode
+	sortDesc        bool
+	limitN          int
 }
 
 type aggOp uint8
@@ -67,56 +72,190 @@ const (
 	aggAvg
 	aggMin
 	aggMax
-	aggQuantile // param holds q in (0, 1), e.g. 0.50, 0.95, 0.99
-	aggGroupKey // emits group key in group_by(...) | {key: ..., count: ...}
+	aggQuantile
+	aggGroupKey
 )
 
 type aggFieldSpec struct {
-	outKey   string
-	op       aggOp
-	arg      *exprNode
-	quantile float64
+	outKey         string
+	prefix         []byte // pre-baked `{"outKey":` or `,"outKey":`
+	op             aggOp
+	arg            *exprNode
+	quantile       float64
+	argGroup       int16 // index into stage.distinctAggArgs (-1 if arg == nil)
+	quantileLeader int16 // index of earlier aggQuantile sharing identical arg (-1 if leader/non-quantile)
 }
 
 type exprKind uint8
 
 const (
-	exprIdentity exprKind = iota // .
-	exprLiteral                  // number, string, bool, null
-	exprPath                     // .a.b[0] or CSV $1 / .col
-	exprPipe                     // lhs | rhs (inside subexpressions)
-	exprBinary                   // == != < <= > >= + - * / // and or
-	exprNot                      // not
-	exprCall1                    // length, type, keys, has(k), contains(v), startswith(s), endswith(s), tonumber, tostring
-	exprObject                   // {k1: e1, k2: e2}
-	exprArray                    // [e1, e2, ...]
+	exprIdentity exprKind = iota
+	exprLiteral
+	exprPath
+	exprPipe
+	exprBinary
+	exprNot
+	exprCall1
+	exprObject
+	exprArray
+)
+
+type binOp uint8
+
+const (
+	opNone binOp = iota
+	opEq
+	opNe
+	opLt
+	opLe
+	opGt
+	opGe
+	opAdd
+	opSub
+	opMul
+	opDiv
+	opAlt
+	opAnd
+	opOr
+)
+
+type builtinFn uint8
+
+const (
+	fnUnknown builtinFn = iota
+	fnType
+	fnLength
+	fnKeys
+	fnHas
+	fnContains
+	fnStartsWith
+	fnEndsWith
+	fnToNumber
+	fnToString
 )
 
 type pathStep struct {
 	key     string
 	idx     int
 	isIndex bool
-	isIter  bool // []
-	col1    int  // 1-based $1, $2 tabular column index if > 0
+	isIter  bool
+	col1    int
 }
 
 type objFieldExpr struct {
-	key  string
-	expr *exprNode
+	key    string
+	prefix []byte // pre-baked `{"key":` (field 0) or `,"key":` (field > 0)
+	expr   *exprNode
 }
 
 type exprNode struct {
-	kind     exprKind
-	lit      Value
-	steps    []pathStep
-	rootSlot int // >= 0 when steps[0] is an object key registered in Query.rootKeys (<64)
-	op       string
-	left     *exprNode
-	right    *exprNode
-	fnName   string
-	arg      *exprNode
-	obj      []objFieldExpr
-	arr      []*exprNode
+	kind      exprKind
+	opCode    binOp
+	fnCode    builtinFn
+	hasLitInt bool
+	rootSlot  int
+	litInt    int64
+	lit       Value
+	steps     []pathStep
+	op        string
+	fnName    string
+	left      *exprNode
+	right     *exprNode
+	arg       *exprNode
+	obj       []objFieldExpr
+	arr       []*exprNode
+}
+
+func makeFieldPrefix(first bool, key string) []byte {
+	buf := make([]byte, 0, len(key)+4)
+	if first {
+		buf = append(buf, '{')
+	} else {
+		buf = append(buf, ',')
+	}
+	buf = appendQuotedJSONString(buf, []byte(key))
+	buf = append(buf, ':')
+	return buf
+}
+
+func bakeObjectPrefixes(fields []objFieldExpr) {
+	for i := range fields {
+		fields[i].prefix = makeFieldPrefix(i == 0, fields[i].key)
+	}
+}
+
+func bakeAggSpecs(st *stage) {
+	st.distinctAggArgs = st.distinctAggArgs[:0]
+	for i := range st.aggSpecs {
+		sp := &st.aggSpecs[i]
+		sp.prefix = makeFieldPrefix(i == 0, sp.outKey)
+		sp.argGroup = -1
+		sp.quantileLeader = -1
+		if sp.arg != nil && sp.op != aggGroupKey {
+			found := -1
+			for g, existing := range st.distinctAggArgs {
+				if exprEqual(existing, sp.arg) {
+					found = g
+					break
+				}
+			}
+			if found < 0 {
+				found = len(st.distinctAggArgs)
+				st.distinctAggArgs = append(st.distinctAggArgs, sp.arg)
+			}
+			sp.argGroup = int16(found)
+		}
+		if sp.op == aggQuantile {
+			for prev := 0; prev < i; prev++ {
+				if st.aggSpecs[prev].op == aggQuantile && st.aggSpecs[prev].quantileLeader < 0 && exprEqual(st.aggSpecs[prev].arg, sp.arg) {
+					sp.quantileLeader = int16(prev)
+					break
+				}
+			}
+		}
+	}
+}
+
+func exprEqual(a, b *exprNode) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.kind != b.kind || a.opCode != b.opCode || a.fnCode != b.fnCode {
+		return false
+	}
+	switch a.kind {
+	case exprIdentity:
+		return true
+	case exprLiteral:
+		return valuesEqual(a.lit, b.lit)
+	case exprPath:
+		return slices.Equal(a.steps, b.steps)
+	case exprPipe, exprBinary:
+		return exprEqual(a.left, b.left) && exprEqual(a.right, b.right)
+	case exprNot, exprCall1:
+		return a.fnName == b.fnName && exprEqual(a.arg, b.arg)
+	case exprObject:
+		if len(a.obj) != len(b.obj) {
+			return false
+		}
+		for i := range a.obj {
+			if a.obj[i].key != b.obj[i].key || !exprEqual(a.obj[i].expr, b.obj[i].expr) {
+				return false
+			}
+		}
+		return true
+	case exprArray:
+		if len(a.arr) != len(b.arr) {
+			return false
+		}
+		for i := range a.arr {
+			if !exprEqual(a.arr[i], b.arr[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // Compile parses and optimizes a jq-compatible query expression into a reusable *Query.
@@ -139,9 +278,10 @@ func Compile(query string) (*Query, error) {
 	}
 
 	q := &Query{
-		src:        s,
-		stages:     stages,
-		rootKeyIdx: make(map[string]int),
+		src:          s,
+		stages:       stages,
+		rootKeyIdx:   make(map[string]int),
+		maxDollarCol: -1,
 	}
 	q.finalizeBindings()
 	if err := validateStages(q.stages); err != nil {
@@ -149,9 +289,10 @@ func Compile(query string) (*Query, error) {
 	}
 	if len(q.stages) > 0 && q.stages[0].kind == stageIter {
 		sub := &Query{
-			src:        s,
-			stages:     cloneStages(q.stages[1:]),
-			rootKeyIdx: make(map[string]int),
+			src:          s,
+			stages:       cloneStages(q.stages[1:]),
+			rootKeyIdx:   make(map[string]int),
+			maxDollarCol: -1,
 		}
 		sub.finalizeBindings()
 		q.elemSubQuery = sub
@@ -160,6 +301,7 @@ func Compile(query string) (*Query, error) {
 }
 
 func (q *Query) finalizeBindings() {
+	q.maxDollarCol = -1
 	for i := 0; i < len(q.stages); i++ {
 		st := &q.stages[i]
 		if st.kind == stageAgg || st.kind == stageGroupBy || st.kind == stageSortBy || st.kind == stageReverse || st.kind == stageLimit {
@@ -173,9 +315,23 @@ func (q *Query) finalizeBindings() {
 				continue
 			}
 		}
+		// Compile-time stage fusion: `[e1, e2, ...] | @tsv` and `[e1, e2, ...] | @csv`!
+		if i > 0 && (st.kind == stageFormatTSV || st.kind == stageFormatCSV) && st.expr == nil &&
+			q.stages[i-1].kind == stageExpr && q.stages[i-1].expr != nil && q.stages[i-1].expr.kind == exprArray {
+			st.expr = q.stages[i-1].expr
+			q.stages = slices.Delete(q.stages, i-1, i)
+			i--
+			continue
+		}
 	}
 
-	// Register up to 64 distinct root object keys across pre-aggregation record stages for single-pass extraction!
+	for i := range q.stages {
+		st := &q.stages[i]
+		if st.kind == stageAgg || st.kind == stageGroupBy {
+			bakeAggSpecs(st)
+		}
+	}
+
 	for i := range q.stages {
 		st := &q.stages[i]
 		if st.kind == stageIter || st.kind == stageGroupBy || st.kind == stageAgg {
@@ -186,16 +342,15 @@ func (q *Query) finalizeBindings() {
 					q.bindRootSlots(st.aggSpecs[j].arg)
 				}
 			}
-			break // after .[], group_by, or agg, cur is no longer the root record!
+			break
 		}
-		if st.kind == stageExpr {
+		if st.kind == stageExpr || st.kind == stageFormatTSV || st.kind == stageFormatCSV {
 			q.bindRootSlots(st.expr)
-			break // after a projection/transformation stageExpr, cur changes!
+			break
 		}
 		q.bindRootSlots(st.expr)
 	}
 
-	// Build flat power-of-2 open-addressed root key table for O(1) 3-instruction lookup!
 	if k := len(q.rootKeys); k > 0 {
 		if k == 64 {
 			q.wantMask = ^uint64(0)
@@ -212,6 +367,11 @@ func (q *Query) finalizeBindings() {
 			q.rootTable[i].slot = -1
 		}
 		for slot, key := range q.rootKeys {
+			if len(key) < 64 {
+				q.rootLenMask |= uint64(1) << uint(len(key))
+			} else {
+				q.hasLongRootKey = true
+			}
 			h := quickKeyHashString(key)
 			idx := h & q.rootMask
 			for q.rootTable[idx].slot >= 0 {
@@ -260,9 +420,7 @@ func validateExpr(n *exprNode) error {
 			}
 		}
 	case exprCall1:
-		switch n.fnName {
-		case "type", "length", "keys", "has", "contains", "startswith", "endswith", "tonumber", "tostring":
-		default:
+		if n.fnCode == fnUnknown {
 			return fmt.Errorf("%w: unknown or misplaced function %q", ErrSyntax, n.fnName)
 		}
 	}
@@ -292,6 +450,7 @@ func cloneStages(src []stage) []stage {
 	out := make([]stage, len(src))
 	for i, st := range src {
 		out[i] = st
+		out[i].distinctAggArgs = nil
 		out[i].expr = cloneExpr(st.expr)
 		out[i].aggExpr = cloneExpr(st.aggExpr)
 		if len(st.aggSpecs) > 0 {
@@ -320,7 +479,7 @@ func cloneExpr(n *exprNode) *exprNode {
 	if len(n.obj) > 0 {
 		cp.obj = make([]objFieldExpr, len(n.obj))
 		for i, f := range n.obj {
-			cp.obj[i] = objFieldExpr{key: f.key, expr: cloneExpr(f.expr)}
+			cp.obj[i] = objFieldExpr{key: f.key, prefix: f.prefix, expr: cloneExpr(f.expr)}
 		}
 	}
 	if len(n.arr) > 0 {
@@ -349,17 +508,50 @@ func quickKeyHashString(s string) uint32 {
 }
 
 func (q *Query) lookupRootSlot(rawInner []byte, hasEsc bool) int {
+	if hasEsc {
+		return q.lookupRootSlotEscaped(rawInner)
+	}
+	n := len(rawInner)
+	if n < 64 {
+		if (q.rootLenMask & (uint64(1) << uint(n))) == 0 {
+			return -1
+		}
+	} else if !q.hasLongRootKey {
+		return -1
+	}
+	var h uint32
+	if n > 0 {
+		h = (uint32(n) << 16) ^ (uint32(rawInner[0]) << 8) ^ uint32(rawInner[n-1]) ^ (uint32(rawInner[n>>1]) << 4)
+	}
+	idx := h & q.rootMask
+	for {
+		ent := q.rootTable[idx]
+		if ent.slot < 0 {
+			return -1
+		}
+		if ent.hash == h && len(rawInner) == len(ent.key) && string(rawInner) == ent.key {
+			return int(ent.slot)
+		}
+		idx = (idx + 1) & q.rootMask
+	}
+}
+
+func (q *Query) lookupRootSlotEscaped(rawInner []byte) int {
 	if len(q.rootTable) == 0 {
 		return -1
 	}
-	b := rawInner
 	var stack [128]byte
-	if hasEsc {
-		var ok bool
-		b, ok = unescapeJSONString(rawInner, stack[:0])
-		if !ok {
+	b, ok := unescapeJSONString(rawInner, stack[:0])
+	if !ok {
+		return -1
+	}
+	n := len(b)
+	if n < 64 {
+		if (q.rootLenMask & (uint64(1) << uint(n))) == 0 {
 			return -1
 		}
+	} else if !q.hasLongRootKey {
+		return -1
 	}
 	h := quickKeyHashBytes(b)
 	idx := h & q.rootMask
@@ -380,24 +572,30 @@ func (q *Query) bindRootSlots(n *exprNode) {
 		return
 	}
 	if n.kind == exprPipe {
-		// Inside `(lhs | rhs)`, only `lhs` receives the root record; `rhs` receives `lhs`'s output!
 		q.bindRootSlots(n.left)
 		return
 	}
-	if n.kind == exprPath && len(n.steps) > 0 && !n.steps[0].isIndex && !n.steps[0].isIter && n.steps[0].col1 == 0 {
-		k := n.steps[0].key
-		slot, exists := q.rootKeyIdx[k]
-		if !exists {
-			if len(q.rootKeys) < 64 {
-				slot = len(q.rootKeys)
-				q.rootKeyIdx[k] = slot
-				q.rootKeys = append(q.rootKeys, k)
-				n.rootSlot = slot
-			} else {
-				n.rootSlot = -1
+	if n.kind == exprPath && len(n.steps) > 0 {
+		if n.steps[0].col1 > 0 {
+			if n.steps[0].col1-1 > q.maxDollarCol {
+				q.maxDollarCol = n.steps[0].col1 - 1
 			}
-		} else {
-			n.rootSlot = slot
+		} else if !n.steps[0].isIndex && !n.steps[0].isIter {
+			k := n.steps[0].key
+			slot, exists := q.rootKeyIdx[k]
+			if !exists {
+				if len(q.rootKeys) < 64 {
+					slot = len(q.rootKeys)
+					q.rootKeyIdx[k] = slot
+					q.rootKeys = append(q.rootKeys, k)
+					n.rootSlot = slot
+				} else {
+					n.rootSlot = -1
+					q.hasUnboundRootKey = true
+				}
+			} else {
+				n.rootSlot = slot
+			}
 		}
 	}
 	q.bindRootSlots(n.left)
@@ -429,12 +627,17 @@ func collectPureRootSlotMask(n *exprNode) (uint64, bool) {
 		}
 		return uint64(1) << uint(n.rootSlot), true
 	case exprNot:
-		return collectPureRootSlotMask(n.arg)
-	case exprCall1:
-		if n.fnName == "has" {
-			return 0, false // has() inspects root object
+		if n.arg == nil {
+			return 0, false
 		}
 		return collectPureRootSlotMask(n.arg)
+	case exprCall1:
+		if n.fnCode == fnHas || n.fnCode == fnKeys || (n.arg == nil && (n.fnCode == fnLength || n.fnCode == fnType || n.fnCode == fnToNumber || n.fnCode == fnToString)) {
+			return 0, false
+		}
+		return collectPureRootSlotMask(n.arg)
+	case exprPipe:
+		return collectPureRootSlotMask(n.left)
 	case exprBinary:
 		m1, ok1 := collectPureRootSlotMask(n.left)
 		m2, ok2 := collectPureRootSlotMask(n.right)
@@ -461,8 +664,8 @@ const (
 	tokLBrack
 	tokRBrack
 	tokIdent
-	tokDollarCol // $1, $2
-	tokFormat    // @tsv, @csv
+	tokDollarCol
+	tokFormat
 	tokString
 	tokNumber
 	tokOp
@@ -566,7 +769,6 @@ func lexQuery(s string) ([]token, error) {
 			out = append(out, token{typ: tokFormat, val: strings.ToLower(s[start:j])})
 			i = j
 		default:
-			// Multi-char operators: == != <= >= //
 			if i+1 < len(s) {
 				two := s[i : i+2]
 				if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "//" {
@@ -581,7 +783,6 @@ func lexQuery(s string) ([]token, error) {
 				continue
 			}
 			if c == '-' {
-				// Negative number literal vs binary minus:
 				prevIsVal := len(out) > 0 && (out[len(out)-1].typ == tokIdent || out[len(out)-1].typ == tokNumber ||
 					out[len(out)-1].typ == tokString || out[len(out)-1].typ == tokRParen || out[len(out)-1].typ == tokRBrack || out[len(out)-1].typ == tokDollarCol)
 				if !prevIsVal && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
@@ -695,6 +896,64 @@ func parseAggCallName(name string) (aggOp, float64, bool) {
 	}
 }
 
+func resolveBinOp(op string) (binOp, int) {
+	switch op {
+	case "//":
+		return opAlt, 1
+	case "or":
+		return opOr, 2
+	case "and":
+		return opAnd, 3
+	case "==":
+		return opEq, 4
+	case "!=":
+		return opNe, 4
+	case "<":
+		return opLt, 4
+	case "<=":
+		return opLe, 4
+	case ">":
+		return opGt, 4
+	case ">=":
+		return opGe, 4
+	case "+":
+		return opAdd, 5
+	case "-":
+		return opSub, 5
+	case "*":
+		return opMul, 6
+	case "/":
+		return opDiv, 6
+	default:
+		return opNone, 0
+	}
+}
+
+func resolveBuiltinFn(name string) builtinFn {
+	switch name {
+	case "type":
+		return fnType
+	case "length":
+		return fnLength
+	case "keys":
+		return fnKeys
+	case "has":
+		return fnHas
+	case "contains":
+		return fnContains
+	case "startswith":
+		return fnStartsWith
+	case "endswith":
+		return fnEndsWith
+	case "tonumber":
+		return fnToNumber
+	case "tostring":
+		return fnToString
+	default:
+		return fnUnknown
+	}
+}
+
 func (p *qParser) parseStage() (stage, []stage, error) {
 	t := p.peek()
 	if t.typ == tokFormat {
@@ -737,10 +996,9 @@ func (p *qParser) parseStage() (stage, []stage, error) {
 			if p.next().typ != tokRParen {
 				return stage{}, nil, fmt.Errorf("%w: expected ')' after group_by(...)", ErrSyntax)
 			}
-			// Default group_by summary emits {key, count} unless followed by an explicit agg object stage!
 			defSpecs := []aggFieldSpec{
-				{outKey: "key", op: aggGroupKey, arg: keyExpr},
-				{outKey: "count", op: aggCount},
+				{outKey: "key", op: aggGroupKey, arg: keyExpr, argGroup: -1, quantileLeader: -1},
+				{outKey: "count", op: aggCount, argGroup: -1, quantileLeader: -1},
 			}
 			return stage{kind: stageGroupBy, expr: keyExpr, aggSpecs: defSpecs}, nil, nil
 
@@ -802,7 +1060,7 @@ func (p *qParser) parseStage() (stage, []stage, error) {
 				kind:      stageAgg,
 				aggSingle: op,
 				aggExpr:   arg,
-				aggSpecs:  []aggFieldSpec{{op: op, arg: arg, quantile: qVal}},
+				aggSpecs:  []aggFieldSpec{{op: op, arg: arg, quantile: qVal, argGroup: -1, quantileLeader: -1}},
 			}, nil, nil
 		}
 	}
@@ -811,13 +1069,11 @@ func (p *qParser) parseStage() (stage, []stage, error) {
 	if err != nil {
 		return stage{}, nil, err
 	}
-	// Check if e is an aggregation object constructor like `{n: count, avg_ms: avg(.ms), p99: p99(.ms)}`!
 	if e.kind == exprObject {
 		if specs, ok := tryExtractGroupAggObject(e, nil); ok {
 			return stage{kind: stageAgg, aggSpecs: specs}, nil, nil
 		}
 	}
-	// Split `.items[].price` into path `.items`, stageIter `.[]`, and `.price` when an iterator `[]` sits inside a path!
 	if e.kind == exprPath {
 		for idx, stp := range e.steps {
 			if stp.isIter {
@@ -853,36 +1109,17 @@ func tryExtractGroupAggObject(objNode *exprNode, groupKeyExpr *exprNode) ([]aggF
 				if arg == nil && op != aggCount {
 					arg = &exprNode{kind: exprIdentity, rootSlot: -1}
 				}
-				specs = append(specs, aggFieldSpec{outKey: f.key, op: op, arg: arg, quantile: qv})
+				specs = append(specs, aggFieldSpec{outKey: f.key, op: op, arg: arg, quantile: qv, argGroup: -1, quantileLeader: -1})
 				continue
 			}
 		}
 		if groupKeyExpr != nil && fe.kind == exprPath && len(fe.steps) == 1 && fe.steps[0].key == "key" {
-			specs = append(specs, aggFieldSpec{outKey: f.key, op: aggGroupKey, arg: groupKeyExpr})
+			specs = append(specs, aggFieldSpec{outKey: f.key, op: aggGroupKey, arg: groupKeyExpr, argGroup: -1, quantileLeader: -1})
 			continue
 		}
 		return nil, false
 	}
 	return specs, hasRealAgg
-}
-
-func opPrecedence(op string) int {
-	switch op {
-	case "//":
-		return 1
-	case "or":
-		return 2
-	case "and":
-		return 3
-	case "==", "!=", "<", "<=", ">", ">=":
-		return 4
-	case "+", "-":
-		return 5
-	case "*", "/":
-		return 6
-	default:
-		return 0
-	}
 }
 
 func (p *qParser) parsePipeOrExpr() (*exprNode, error) {
@@ -911,7 +1148,7 @@ func (p *qParser) parseExpr(minPrec int) (*exprNode, error) {
 		if t.typ != tokOp {
 			break
 		}
-		prec := opPrecedence(t.val)
+		code, prec := resolveBinOp(t.val)
 		if prec <= minPrec {
 			break
 		}
@@ -920,9 +1157,8 @@ func (p *qParser) parseExpr(minPrec int) (*exprNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		lhs = &exprNode{kind: exprBinary, op: t.val, left: lhs, right: rhs, rootSlot: -1}
+		lhs = &exprNode{kind: exprBinary, opCode: code, op: t.val, left: lhs, right: rhs, rootSlot: -1}
 	}
-	// Postfix `| not` inside subexpressions or boolean expressions? Handled as `not` prefix/primary or pipeline.
 	return lhs, nil
 }
 
@@ -950,7 +1186,17 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid number %q", ErrSyntax, t.val)
 		}
-		return &exprNode{kind: exprLiteral, lit: Value{kind: KindNumber, raw: []byte(t.val), num: f, hasNum: true}, rootSlot: -1}, nil
+		rawB := []byte(t.val)
+		nd := &exprNode{
+			kind:     exprLiteral,
+			lit:      Value{kind: KindNumber, raw: rawB, num: f, hasNum: true},
+			rootSlot: -1,
+		}
+		if iv, okI := parsePureInt64(rawB); okI {
+			nd.litInt = iv
+			nd.hasLitInt = true
+		}
+		return nd, nil
 
 	case tokString:
 		p.next()
@@ -994,7 +1240,6 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 				}
 				return &exprNode{kind: exprNot, arg: arg, rootSlot: -1}, nil
 			}
-			// Standalone postfix `not` (as in `.a | not` or `select(.a | not)`):
 			nextTyp := p.peek().typ
 			if nextTyp == tokEOF || nextTyp == tokPipe || nextTyp == tokRParen || nextTyp == tokRBrack || nextTyp == tokRBrace || nextTyp == tokComma || nextTyp == tokOp {
 				return &exprNode{kind: exprNot, arg: nil, rootSlot: -1}, nil
@@ -1019,7 +1264,7 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 					return nil, fmt.Errorf("%w: expected ')' after %s(...)", ErrSyntax, t.val)
 				}
 			}
-			return &exprNode{kind: exprCall1, fnName: t.val, arg: arg, rootSlot: -1}, nil
+			return &exprNode{kind: exprCall1, fnCode: resolveBuiltinFn(t.val), fnName: t.val, arg: arg, rootSlot: -1}, nil
 		}
 
 	default:
@@ -1028,7 +1273,7 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 }
 
 func (p *qParser) parsePath() (*exprNode, error) {
-	p.next() // consume leading '.'
+	p.next()
 	var steps []pathStep
 
 	for {
@@ -1064,7 +1309,6 @@ func (p *qParser) parsePath() (*exprNode, error) {
 			break
 		}
 
-		// Continue chained accessors: `.a.b` or `.a[0]`
 		if p.peek().typ == tokDot {
 			p.next()
 			nt := p.peek()
@@ -1086,7 +1330,7 @@ func (p *qParser) parsePath() (*exprNode, error) {
 }
 
 func (p *qParser) parseObjectExpr() (*exprNode, error) {
-	p.next() // '{'
+	p.next()
 	var fields []objFieldExpr
 	if p.peek().typ == tokRBrace {
 		p.next()
@@ -1095,7 +1339,6 @@ func (p *qParser) parseObjectExpr() (*exprNode, error) {
 	for {
 		kt := p.peek()
 		if kt.typ == tokDot {
-			// jq shorthand `{.id, .route}` -> `{id: .id, route: .route}`!
 			pe, err := p.parsePath()
 			if err != nil {
 				return nil, err
@@ -1116,7 +1359,6 @@ func (p *qParser) parseObjectExpr() (*exprNode, error) {
 					return nil, err
 				}
 			} else {
-				// jq shorthand `{id, route}` -> `{id: .id, route: .route}`!
 				valExpr = &exprNode{kind: exprPath, steps: []pathStep{{key: kt.val}}, rootSlot: -1}
 			}
 			fields = append(fields, objFieldExpr{key: kt.val, expr: valExpr})
@@ -1135,11 +1377,12 @@ func (p *qParser) parseObjectExpr() (*exprNode, error) {
 			break
 		}
 	}
+	bakeObjectPrefixes(fields)
 	return &exprNode{kind: exprObject, obj: fields, rootSlot: -1}, nil
 }
 
 func (p *qParser) parseArrayExpr() (*exprNode, error) {
-	p.next() // '['
+	p.next()
 	var elems []*exprNode
 	if p.peek().typ == tokRBrack {
 		p.next()
@@ -1166,16 +1409,173 @@ func (p *qParser) parseArrayExpr() (*exprNode, error) {
 
 type evalCtx struct {
 	rootSlots    [64]Value
+	rootSeenMask uint64
 	hasRootSlots bool
 	csvCols      []Value
+	csvSlotCols  *[64]int32
 	csvHeaderIdx map[string]int
-	scratch      []byte // arena scratch for constructed objects/arrays within a single record
+	scratch      []byte
 }
 
 func (ec *evalCtx) allocScratch(b []byte) []byte {
 	off := len(ec.scratch)
 	ec.scratch = append(ec.scratch, b...)
 	return ec.scratch[off:len(ec.scratch)]
+}
+
+func appendObjectExprJSON(dst []byte, fields []objFieldExpr, cur Value, ec *evalCtx) []byte {
+	if len(fields) == 0 {
+		return append(dst, '{', '}')
+	}
+	for i := range fields {
+		dst = append(dst, fields[i].prefix...)
+		fv := evalNode(fields[i].expr, cur, ec)
+		dst = fv.AppendJSON(dst)
+	}
+	return append(dst, '}')
+}
+
+func appendArrayExprJSON(dst []byte, elems []*exprNode, cur Value, ec *evalCtx) []byte {
+	dst = append(dst, '[')
+	for i, el := range elems {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		ev := evalNode(el, cur, ec)
+		dst = ev.AppendJSON(dst)
+	}
+	return append(dst, ']')
+}
+
+// evalBool evaluates a predicate directly to a Go bool without materializing intermediate BoolValues.
+func evalBool(n *exprNode, cur Value, ec *evalCtx) bool {
+	if n == nil {
+		return cur.Truthy()
+	}
+	switch n.kind {
+	case exprNot:
+		if n.arg == nil {
+			return !cur.Truthy()
+		}
+		return !evalBool(n.arg, cur, ec)
+
+	case exprPipe:
+		mid := evalNode(n.left, cur, ec)
+		savedSlots := ec.hasRootSlots
+		savedCols := ec.csvCols
+		savedSlotCols := ec.csvSlotCols
+		savedHdr := ec.csvHeaderIdx
+		ec.hasRootSlots = false
+		ec.csvCols = nil
+		ec.csvSlotCols = nil
+		ec.csvHeaderIdx = nil
+		res := evalBool(n.right, mid, ec)
+		ec.hasRootSlots = savedSlots
+		ec.csvCols = savedCols
+		ec.csvSlotCols = savedSlotCols
+		ec.csvHeaderIdx = savedHdr
+		return res
+
+	case exprBinary:
+		switch n.opCode {
+		case opAnd:
+			return evalBool(n.left, cur, ec) && evalBool(n.right, cur, ec)
+		case opOr:
+			return evalBool(n.left, cur, ec) || evalBool(n.right, cur, ec)
+		case opEq:
+			if n.right.kind == exprLiteral && n.right.lit.kind == KindString {
+				lv := evalNode(n.left, cur, ec)
+				if lv.kind != KindString {
+					return false
+				}
+				if !lv.hasEsc {
+					return bytes.Equal(lv.raw, n.right.lit.raw)
+				}
+				return valuesEqual(lv, n.right.lit)
+			}
+			if n.right.hasLitInt {
+				return equalsLitInt(evalNode(n.left, cur, ec), n.right)
+			}
+			return valuesEqual(evalNode(n.left, cur, ec), evalNode(n.right, cur, ec))
+		case opNe:
+			if n.right.kind == exprLiteral && n.right.lit.kind == KindString {
+				lv := evalNode(n.left, cur, ec)
+				if lv.kind != KindString {
+					return true
+				}
+				if !lv.hasEsc {
+					return !bytes.Equal(lv.raw, n.right.lit.raw)
+				}
+				return !valuesEqual(lv, n.right.lit)
+			}
+			if n.right.hasLitInt {
+				return !equalsLitInt(evalNode(n.left, cur, ec), n.right)
+			}
+			return !valuesEqual(evalNode(n.left, cur, ec), evalNode(n.right, cur, ec))
+		case opLt:
+			if n.right.hasLitInt {
+				return compareValueToLitInt(evalNode(n.left, cur, ec), n.right) < 0
+			}
+			return compareValues(evalNode(n.left, cur, ec), evalNode(n.right, cur, ec)) < 0
+		case opLe:
+			if n.right.hasLitInt {
+				return compareValueToLitInt(evalNode(n.left, cur, ec), n.right) <= 0
+			}
+			return compareValues(evalNode(n.left, cur, ec), evalNode(n.right, cur, ec)) <= 0
+		case opGt:
+			if n.right.hasLitInt {
+				return compareValueToLitInt(evalNode(n.left, cur, ec), n.right) > 0
+			}
+			return compareValues(evalNode(n.left, cur, ec), evalNode(n.right, cur, ec)) > 0
+		case opGe:
+			if n.right.hasLitInt {
+				return compareValueToLitInt(evalNode(n.left, cur, ec), n.right) >= 0
+			}
+			return compareValues(evalNode(n.left, cur, ec), evalNode(n.right, cur, ec)) >= 0
+		case opAlt:
+			lv := evalNode(n.left, cur, ec)
+			if lv.Truthy() {
+				return true
+			}
+			return evalBool(n.right, cur, ec)
+		}
+	}
+	return evalNode(n, cur, ec).Truthy()
+}
+
+// compareValueToLitInt compares a against a pre-parsed integer literal node rhs without re-parsing rhs.lit.raw.
+func compareValueToLitInt(a Value, rhs *exprNode) int {
+	if a.kind == KindNumber || (a.kind == KindString && a.isCSV) {
+		if len(a.raw) > 0 {
+			if ia, okA := parsePureInt64(a.raw); okA {
+				return cmp.Compare(ia, rhs.litInt)
+			}
+		}
+		if rhs.litInt < -9007199254740992 || rhs.litInt > 9007199254740992 {
+			return compareValues(a, rhs.lit)
+		}
+		if fa, okA := a.Float64(); okA {
+			return cmp.Compare(fa, rhs.lit.num)
+		}
+	}
+	return cmp.Compare(a.kind, KindNumber)
+}
+
+func equalsLitInt(a Value, rhs *exprNode) bool {
+	if a.kind == KindNumber || (a.kind == KindString && a.isCSV) {
+		if len(a.raw) > 0 {
+			if ia, okA := parsePureInt64(a.raw); okA {
+				return ia == rhs.litInt
+			}
+		}
+		if rhs.litInt < -9007199254740992 || rhs.litInt > 9007199254740992 {
+			return valuesEqual(a, rhs.lit)
+		}
+		if fa, okA := a.Float64(); okA {
+			return fa == rhs.lit.num
+		}
+	}
+	return false
 }
 
 func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
@@ -1191,20 +1591,23 @@ func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
 		mid := evalNode(n.left, cur, ec)
 		savedSlots := ec.hasRootSlots
 		savedCols := ec.csvCols
+		savedSlotCols := ec.csvSlotCols
 		savedHdr := ec.csvHeaderIdx
 		ec.hasRootSlots = false
 		ec.csvCols = nil
+		ec.csvSlotCols = nil
 		ec.csvHeaderIdx = nil
 		res := evalNode(n.right, mid, ec)
 		ec.hasRootSlots = savedSlots
 		ec.csvCols = savedCols
+		ec.csvSlotCols = savedSlotCols
 		ec.csvHeaderIdx = savedHdr
 		return res
 	case exprNot:
 		if n.arg == nil {
 			return BoolValue(!cur.Truthy())
 		}
-		return BoolValue(!evalNode(n.arg, cur, ec).Truthy())
+		return BoolValue(!evalBool(n.arg, cur, ec))
 
 	case exprPath:
 		v := cur
@@ -1218,15 +1621,28 @@ func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
 					return MissingValue()
 				}
 				startIdx = 1
-			} else if !s0.isIndex && ec.csvHeaderIdx != nil {
-				if cIdx, ok := ec.csvHeaderIdx[s0.key]; ok && cIdx < len(ec.csvCols) {
-					v = ec.csvCols[cIdx]
-				} else {
-					return MissingValue()
+			} else if !s0.isIndex {
+				if ec.csvSlotCols != nil && n.rootSlot >= 0 {
+					cIdx := int(ec.csvSlotCols[n.rootSlot])
+					if cIdx >= 0 && cIdx < len(ec.csvCols) {
+						v = ec.csvCols[cIdx]
+					} else {
+						return MissingValue()
+					}
+					startIdx = 1
+				} else if ec.csvHeaderIdx != nil {
+					if cIdx, ok := ec.csvHeaderIdx[s0.key]; ok && cIdx < len(ec.csvCols) {
+						v = ec.csvCols[cIdx]
+					} else {
+						return MissingValue()
+					}
+					startIdx = 1
 				}
-				startIdx = 1
 			}
 		} else if ec.hasRootSlots && n.rootSlot >= 0 {
+			if (ec.rootSeenMask & (uint64(1) << uint(n.rootSlot))) == 0 {
+				return MissingValue()
+			}
 			v = ec.rootSlots[n.rootSlot]
 			startIdx = 1
 		}
@@ -1256,73 +1672,49 @@ func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
 
 	case exprObject:
 		var tmp [256]byte
-		buf := tmp[:0]
-		buf = append(buf, '{')
-		for i, f := range n.obj {
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			buf = appendQuotedJSONString(buf, []byte(f.key))
-			buf = append(buf, ':')
-			fv := evalNode(f.expr, cur, ec)
-			buf = fv.AppendJSON(buf)
-		}
-		buf = append(buf, '}')
-		return Value{kind: KindObject, raw: ec.allocScratch(buf)}
+		buf := appendObjectExprJSON(tmp[:0], n.obj, cur, ec)
+		return compactObjectValue(ec.allocScratch(buf))
 
 	case exprArray:
 		var tmp [256]byte
-		buf := tmp[:0]
-		buf = append(buf, '[')
-		for i, el := range n.arr {
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			ev := evalNode(el, cur, ec)
-			buf = ev.AppendJSON(buf)
-		}
-		buf = append(buf, ']')
-		return Value{kind: KindArray, raw: ec.allocScratch(buf)}
+		buf := appendArrayExprJSON(tmp[:0], n.arr, cur, ec)
+		return compactArrayValue(ec.allocScratch(buf))
 
 	case exprCall1:
-		return evalBuiltinCall(n.fnName, n.arg, cur, ec)
+		return evalBuiltinCall(n.fnCode, n.arg, cur, ec)
 
 	case exprBinary:
-		switch n.op {
-		case "and":
-			if !evalNode(n.left, cur, ec).Truthy() {
-				return BoolValue(false)
-			}
-			return BoolValue(evalNode(n.right, cur, ec).Truthy())
-		case "or":
-			if evalNode(n.left, cur, ec).Truthy() {
-				return BoolValue(true)
-			}
-			return BoolValue(evalNode(n.right, cur, ec).Truthy())
-		case "//":
+		switch n.opCode {
+		case opAnd:
+			return BoolValue(evalBool(n.left, cur, ec) && evalBool(n.right, cur, ec))
+		case opOr:
+			return BoolValue(evalBool(n.left, cur, ec) || evalBool(n.right, cur, ec))
+		case opAlt:
 			lv := evalNode(n.left, cur, ec)
 			if lv.Truthy() {
 				return lv
 			}
 			return evalNode(n.right, cur, ec)
+		case opEq, opNe, opLt, opLe, opGt, opGe:
+			return BoolValue(evalBool(n, cur, ec))
 		}
 		lv := evalNode(n.left, cur, ec)
 		rv := evalNode(n.right, cur, ec)
-		return evalBinaryValues(n.op, lv, rv, ec)
+		return evalBinaryArith(n.opCode, lv, rv, ec)
 	}
 	return MissingValue()
 }
 
-func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
-	switch name {
-	case "type":
+func evalBuiltinCall(fn builtinFn, arg *exprNode, cur Value, ec *evalCtx) Value {
+	switch fn {
+	case fnType:
 		t := cur
 		if arg != nil {
 			t = evalNode(arg, cur, ec)
 		}
 		return SyntheticStringValue([]byte(t.Kind().TypeName()))
 
-	case "length":
+	case fnLength:
 		t := cur
 		if arg != nil {
 			t = evalNode(arg, cur, ec)
@@ -1333,7 +1725,6 @@ func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
 		case KindString:
 			var sBuf [128]byte
 			b, _ := t.StringBytes(sBuf[:0])
-			// Count UTF-8 runes like jq!
 			cnt := 0
 			for range string(b) {
 				cnt++
@@ -1354,11 +1745,11 @@ func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
 		}
 		return NullValue()
 
-	case "keys":
+	case fnKeys:
 		if cur.kind == KindArray {
 			cnt := 0
 			ForEachArrayElem(cur.raw, func(_ Value) bool { cnt++; return true })
-			var out []byte
+			out := make([]byte, 0, cnt*3+2)
 			out = append(out, '[')
 			for i := range cnt {
 				if i > 0 {
@@ -1367,7 +1758,7 @@ func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
 				out = strconv.AppendInt(out, int64(i), 10)
 			}
 			out = append(out, ']')
-			return Value{kind: KindArray, raw: ec.allocScratch(out)}
+			return compactArrayValue(ec.allocScratch(out))
 		}
 		if cur.kind != KindObject {
 			return NullValue()
@@ -1392,9 +1783,9 @@ func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
 			out = appendQuotedJSONString(out, []byte(k))
 		}
 		out = append(out, ']')
-		return Value{kind: KindArray, raw: ec.allocScratch(out)}
+		return compactArrayValue(ec.allocScratch(out))
 
-	case "has":
+	case fnHas:
 		if arg == nil {
 			return BoolValue(false)
 		}
@@ -1405,14 +1796,14 @@ func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
 				return BoolValue(exists)
 			}
 		} else if cur.kind == KindArray {
-			if idx, ok := kv.Int64(); ok && idx >= 0 {
+			if idx, ok := kv.Int64(); ok && idx >= 0 && idx <= int64(len(cur.raw)) {
 				_, exists := LookupArrayIndex(cur.raw, int(idx))
 				return BoolValue(exists)
 			}
 		}
 		return BoolValue(false)
 
-	case "contains", "startswith", "endswith":
+	case fnContains, fnStartsWith, fnEndsWith:
 		if arg == nil || cur.kind != KindString {
 			return BoolValue(false)
 		}
@@ -1420,19 +1811,26 @@ func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
 		if av.kind != KindString {
 			return BoolValue(false)
 		}
-		var b1, b2 [128]byte
-		s1, _ := cur.StringBytes(b1[:0])
-		s2, _ := av.StringBytes(b2[:0])
-		switch name {
-		case "contains":
+		s1 := cur.raw
+		var b1 [128]byte
+		if cur.hasEsc {
+			s1, _ = cur.StringBytes(b1[:0])
+		}
+		s2 := av.raw
+		var b2 [128]byte
+		if av.hasEsc {
+			s2, _ = av.StringBytes(b2[:0])
+		}
+		switch fn {
+		case fnContains:
 			return BoolValue(bytes.Contains(s1, s2))
-		case "startswith":
+		case fnStartsWith:
 			return BoolValue(bytes.HasPrefix(s1, s2))
 		default:
 			return BoolValue(bytes.HasSuffix(s1, s2))
 		}
 
-	case "tonumber":
+	case fnToNumber:
 		t := cur
 		if arg != nil {
 			t = evalNode(arg, cur, ec)
@@ -1441,15 +1839,18 @@ func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
 			return FloatValue(f)
 		}
 		if t.kind == KindString {
+			s := t.raw
 			var b1 [64]byte
-			s, _ := t.StringBytes(b1[:0])
+			if t.hasEsc {
+				s, _ = t.StringBytes(b1[:0])
+			}
 			if f, ok := parseFastFloat(s); ok {
 				return FloatValue(f)
 			}
 		}
 		return NullValue()
 
-	case "tostring":
+	case fnToString:
 		t := cur
 		if arg != nil {
 			t = evalNode(arg, cur, ec)
@@ -1457,19 +1858,19 @@ func evalBuiltinCall(name string, arg *exprNode, cur Value, ec *evalCtx) Value {
 		if t.kind == KindString {
 			return t
 		}
-		raw := t.AppendJSON(nil)
+		var tmp [64]byte
+		raw := t.AppendJSON(tmp[:0])
 		return SyntheticStringValue(ec.allocScratch(raw))
 	}
 	return NullValue()
 }
 
 func compareValues(a, b Value) int {
-	// Exact 64-bit integer comparison before float64 so >2^53 integers compare accurately!
 	if (a.kind == KindNumber || (a.kind == KindString && a.isCSV)) &&
 		(b.kind == KindNumber || (b.kind == KindString && b.isCSV)) {
-		if len(a.raw) > 0 && len(b.raw) > 0 && bytes.IndexAny(a.raw, ".eE") < 0 && bytes.IndexAny(b.raw, ".eE") < 0 {
-			if ia, okA := parseFastInt(a.raw); okA {
-				if ib, okB := parseFastInt(b.raw); okB {
+		if len(a.raw) > 0 && len(b.raw) > 0 {
+			if ia, okA := parsePureInt64(a.raw); okA {
+				if ib, okB := parsePureInt64(b.raw); okB {
 					return cmp.Compare(ia, ib)
 				}
 			}
@@ -1498,6 +1899,9 @@ func compareValues(a, b Value) int {
 		}
 		return 1
 	case KindString:
+		if !a.hasEsc && !b.hasEsc {
+			return bytes.Compare(a.raw, b.raw)
+		}
 		var s1, s2 [128]byte
 		b1, _ := a.StringBytes(s1[:0])
 		b2, _ := b.StringBytes(s2[:0])
@@ -1513,9 +1917,9 @@ func valuesEqual(a, b Value) bool {
 	}
 	if (a.kind == KindNumber || (a.kind == KindString && a.isCSV)) &&
 		(b.kind == KindNumber || (b.kind == KindString && b.isCSV)) {
-		if len(a.raw) > 0 && len(b.raw) > 0 && bytes.IndexAny(a.raw, ".eE") < 0 && bytes.IndexAny(b.raw, ".eE") < 0 {
-			if ia, okA := parseFastInt(a.raw); okA {
-				if ib, okB := parseFastInt(b.raw); okB {
+		if len(a.raw) > 0 && len(b.raw) > 0 {
+			if ia, okA := parsePureInt64(a.raw); okA {
+				if ib, okB := parsePureInt64(b.raw); okB {
 					return ia == ib
 				}
 			}
@@ -1535,21 +1939,9 @@ func valuesEqual(a, b Value) bool {
 	return compareValues(a, b) == 0
 }
 
-func evalBinaryValues(op string, a, b Value, ec *evalCtx) Value {
+func evalBinaryArith(op binOp, a, b Value, ec *evalCtx) Value {
 	switch op {
-	case "==":
-		return BoolValue(valuesEqual(a, b))
-	case "!=":
-		return BoolValue(!valuesEqual(a, b))
-	case "<":
-		return BoolValue(compareValues(a, b) < 0)
-	case "<=":
-		return BoolValue(compareValues(a, b) <= 0)
-	case ">":
-		return BoolValue(compareValues(a, b) > 0)
-	case ">=":
-		return BoolValue(compareValues(a, b) >= 0)
-	case "+":
+	case opAdd:
 		if a.IsNull() {
 			return b
 		}
@@ -1560,26 +1952,26 @@ func evalBinaryValues(op string, a, b Value, ec *evalCtx) Value {
 			var s1, s2 [128]byte
 			b1, _ := a.StringBytes(s1[:0])
 			b2, _ := b.StringBytes(s2[:0])
-			joined := make([]byte, 0, len(b1)+len(b2))
-			joined = append(joined, b1...)
-			joined = append(joined, b2...)
-			return SyntheticStringValue(ec.allocScratch(joined))
+			off := len(ec.scratch)
+			ec.scratch = append(ec.scratch, b1...)
+			ec.scratch = append(ec.scratch, b2...)
+			return SyntheticStringValue(ec.scratch[off:len(ec.scratch)])
 		}
 		fa, okA := a.Float64()
 		fb, okB := b.Float64()
 		if okA && okB {
 			return FloatValue(fa + fb)
 		}
-	case "-", "*", "/":
+	case opSub, opMul, opDiv:
 		fa, okA := a.Float64()
 		fb, okB := b.Float64()
 		if okA && okB {
 			switch op {
-			case "-":
+			case opSub:
 				return FloatValue(fa - fb)
-			case "*":
+			case opMul:
 				return FloatValue(fa * fb)
-			case "/":
+			case opDiv:
 				if fb == 0 {
 					return NullValue()
 				}

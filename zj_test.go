@@ -45,15 +45,19 @@ func TestZeroAllocGettersAndUnicode(t *testing.T) {
 		t.Fatalf("expected missing key to return ok=false")
 	}
 
-	// Verify 0 heap allocs on unescaped path extraction!
+	// Verify 0 heap allocs on unescaped path extraction (including negative array indexing -1)!
 	allocs := testing.AllocsPerRun(100, func() {
 		v, ok := zj.GetFloat(doc, "metrics", "ms")
 		if !ok || v != 42.75 {
 			t.Fatal("unexpected")
 		}
+		tagVal, okT := zj.Get(doc, "metrics", "tags", "-1")
+		if !okT || !bytes.Equal(tagVal.Raw(), []byte("canary")) {
+			t.Fatal("unexpected negative index")
+		}
 	})
 	if allocs != 0 {
-		t.Fatalf("GetFloat allocated %.1f times, want 0", allocs)
+		t.Fatalf("GetFloat/GetString(-1) allocated %.1f times, want 0", allocs)
 	}
 }
 
@@ -349,14 +353,56 @@ func TestCLIAndMmapFastPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(bin, "-r", `select(.status >= 500) | .route`, bigPath)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("zj CLI failed: %v\n%s", err, out)
+	// Test both default pread worker ring (ExecuteReaderAt) and opt-in --mmap fast path:
+	for _, extraArgs := range [][]string{nil, {"--mmap"}} {
+		cliArgs := append([]string{}, extraArgs...)
+		cliArgs = append(cliArgs, "-r", `select(.status >= 500) | .route`, bigPath)
+		cmd := exec.Command(bin, cliArgs...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("zj CLI %v failed: %v\n%s", extraArgs, err, out)
+		}
+		gotLines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if len(gotLines) != wantHits || gotLines[0] != "/boom" {
+			t.Fatalf("CLI %v got %d hits (%v), want %d", extraArgs, len(gotLines), gotLines[0], wantHits)
+		}
 	}
-	gotLines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(gotLines) != wantHits || gotLines[0] != "/boom" {
-		t.Fatalf("CLI mmap got %d hits (%v), want %d", len(gotLines), gotLines[0], wantHits)
+
+	// Direct ExecuteReaderAt parity across filter+TSV, group_by, sort_by, reverse, and limit(N):
+	rf, err := os.Open(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rf.Close()
+	fi, err := rf.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, err := os.ReadFile(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, qStr := range []string{
+		`select(.status >= 500) | [.route, .status] | @tsv`,
+		`group_by(.route) | {route: .key, n: count} | sort_by(.route)`,
+		`select(.status >= 500) | {route, status} | sort_by(.status)`,
+		`select(.status >= 500) | .route | reverse`,
+		`select(.status >= 500) | .route | limit(5)`,
+	} {
+		q, err := zj.Compile(qStr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var outBytes, outPread bytes.Buffer
+		if err := q.ExecuteBytes(rawBytes, &outBytes, zj.WithRawOutput(true), zj.WithWorkers(4)); err != nil {
+			t.Fatalf("ExecuteBytes(%s): %v", qStr, err)
+		}
+		if err := q.ExecuteReaderAt(rf, fi.Size(), &outPread, zj.WithRawOutput(true), zj.WithWorkers(4)); err != nil {
+			t.Fatalf("ExecuteReaderAt(%s): %v", qStr, err)
+		}
+		if !bytes.Equal(outBytes.Bytes(), outPread.Bytes()) {
+			t.Fatalf("ExecuteReaderAt != ExecuteBytes for %q:\npread=%q\nbytes=%q", qStr, outPread.String(), outBytes.String())
+		}
 	}
 }
 

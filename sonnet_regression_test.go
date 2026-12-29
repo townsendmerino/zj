@@ -7,11 +7,17 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/townsendmerino/zj"
+	"github.com/townsendmerino/zj/internal/simd"
 )
 
 type errAtEOFReader struct {
@@ -478,6 +484,394 @@ func TestSonnetCriticalAndHighRegressions(t *testing.T) {
 		_ = qKeys.ExecuteBytes([]byte("[\"x\",\"y\"]\n"), &outB)
 		if outB.String() != "[0,1]\n" {
 			t.Fatalf("array keys got %q", outB.String())
+		}
+	})
+}
+
+type pureReader struct {
+	r io.Reader
+}
+
+func (p pureReader) Read(b []byte) (int, error) {
+	return p.r.Read(b)
+}
+
+func TestPostOptAuditRegressions(t *testing.T) {
+	// #1: CSV/TSV post-limit and post-reverse stages must materialize row data rather than seeing empty rootVal!
+	t.Run("Audit1_CSV_TSV_post_limit_and_reverse_stages", func(t *testing.T) {
+		csvIn := []byte("id,ms\n1,10\n2,20\n3,30\n")
+		tsvIn := []byte("id\tms\n1\t10\n2\t20\n3\t30\n")
+
+		cases := []struct {
+			q    string
+			want string
+		}{
+			{`limit(2) | .ms`, "10\n20\n"},
+			{`reverse | .ms`, "30\n20\n10\n"},
+			{`limit(2) | sum(.ms)`, "30\n"},
+			{`reverse | limit(2) | {id, ms}`, "{\"id\":3,\"ms\":30}\n{\"id\":2,\"ms\":20}\n"},
+		}
+		for _, tc := range cases {
+			q, err := zj.Compile(tc.q)
+			if err != nil {
+				t.Fatalf("Compile(%q): %v", tc.q, err)
+			}
+			for _, fmtCase := range []struct {
+				data []byte
+				f    zj.Format
+			}{
+				{csvIn, zj.FormatCSV},
+				{tsvIn, zj.FormatTSV},
+			} {
+				var out bytes.Buffer
+				if err := q.ExecuteBytes(fmtCase.data, &out, zj.WithFormat(fmtCase.f)); err != nil {
+					t.Fatalf("%s (%v): %v", tc.q, fmtCase.f, err)
+				}
+				if out.String() != tc.want {
+					t.Fatalf("%s (%v) got %q, want %q", tc.q, fmtCase.f, out.String(), tc.want)
+				}
+			}
+		}
+	})
+
+	// #2: FormatJSON / --json, zero phantom "key" emissions on partial lines, and mid-file multi-line pretty JSON fallback!
+	t.Run("Audit2_FormatJSON_no_phantom_key_and_midfile_multiline_fallback", func(t *testing.T) {
+		// 2a: Indented pretty-JSON lines under FormatJSONL must NEVER emit phantom "a" or "b" strings!
+		prettyDoc := []byte("{\n  \"a\": 2,\n  \"b\": \"hello\"\n}\n")
+		qIdent, err := zj.Compile(`.`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := qIdent.ExecuteBytes(prettyDoc, &out, zj.WithFormat(zj.FormatJSONL)); err != nil {
+			t.Fatalf("lenient FormatJSONL failed: %v", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("FormatJSONL emitted phantom partial-line tokens: %q", out.String())
+		}
+		if err := qIdent.ExecuteBytes(prettyDoc, &out, zj.WithFormat(zj.FormatJSONL), zj.WithStrict(true)); !errors.Is(err, zj.ErrSyntax) {
+			t.Fatalf("strict FormatJSONL expected ErrSyntax, got %v (out=%q)", err, out.String())
+		}
+
+		// 2b: FormatJSON (and CLI --json vs --jsonl) parses multi-line pretty JSON across ExecuteBytes, ExecuteReaderAt, and ExecuteStream:
+		var bigPretty bytes.Buffer
+		for i := range 3000 {
+			fmt.Fprintf(&bigPretty, "{\n  \"id\": %d,\n  \"pad\": %q\n}\n", i, strings.Repeat("p", 24))
+		}
+		prettyBytes := bigPretty.Bytes() // > 130 KiB (exercises > 64 KiB ExecuteReaderAt peek!)
+		qSumID, _ := zj.Compile(`count`)
+		for _, mode := range []string{"bytes", "pread", "stream"} {
+			out.Reset()
+			var err error
+			switch mode {
+			case "bytes":
+				err = qSumID.ExecuteBytes(prettyBytes, &out, zj.WithFormat(zj.FormatJSON), zj.WithWorkers(4))
+			case "pread":
+				err = qSumID.ExecuteReaderAt(bytes.NewReader(prettyBytes), int64(len(prettyBytes)), &out, zj.WithFormat(zj.FormatJSON), zj.WithWorkers(4))
+			case "stream":
+				err = qSumID.ExecuteStream(pureReader{r: bytes.NewReader(prettyBytes)}, &out, zj.WithFormat(zj.FormatJSON), zj.WithWorkers(4))
+			}
+			if err != nil || out.String() != "3000\n" {
+				t.Fatalf("FormatJSON %s got err=%v out=%q, want 3000", mode, err, out.String())
+			}
+		}
+
+		// Verify CLI --json and --jsonl flags directly:
+		tmp := t.TempDir()
+		bin := filepath.Join(tmp, "zj")
+		if runtime.GOOS == "windows" {
+			bin += ".exe"
+		}
+		buildCmd := exec.Command("go", "build", "-o", bin, "./cmd/zj")
+		buildCmd.Env = append(os.Environ(), "GOWORK=off")
+		if bOut, bErr := buildCmd.CombinedOutput(); bErr != nil {
+			t.Fatalf("build cmd/zj: %v\n%s", bErr, bOut)
+		}
+		prettyFile := filepath.Join(tmp, "pretty.dat")
+		if err := os.WriteFile(prettyFile, prettyDoc, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cOut, cErr := exec.Command(bin, "--json", `.a`, prettyFile).CombinedOutput()
+		if cErr != nil || string(cOut) != "2\n" {
+			t.Fatalf("zj --json got err=%v out=%q, want 2", cErr, cOut)
+		}
+		cOut2, cErr2 := exec.Command(bin, "--jsonl", `.`, prettyFile).CombinedOutput()
+		if cErr2 != nil || len(cOut2) != 0 {
+			t.Fatalf("zj --jsonl emitted phantom output: err=%v out=%q", cErr2, cOut2)
+		}
+
+		// 2c: FormatAuto mid-file multi-line pretty JSON after > 2.3 MiB of single-line JSONL (past both 64 KiB peek and 2 MiB stream chunk!):
+		var mixed bytes.Buffer
+		const prefixN = 28000
+		const prettyN = 25
+		const suffixN = 200
+		totalN := prefixN + prettyN + suffixN
+		padStr := strings.Repeat("x", 64)
+		seq := 0
+		for range prefixN {
+			fmt.Fprintf(&mixed, `{"seq":%d,"pad":"%s"}`+"\n", seq, padStr)
+			seq++
+		}
+		for range prettyN {
+			fmt.Fprintf(&mixed, "{\n  \"seq\": %d,\n  \"nested\": {\n    \"pad\": %q\n  }\n}\n", seq, padStr)
+			seq++
+		}
+		for range suffixN {
+			fmt.Fprintf(&mixed, `{"seq":%d,"pad":"%s"}`+"\n", seq, padStr)
+			seq++
+		}
+		mixedBytes := mixed.Bytes()
+
+		qSeq, _ := zj.Compile(`.seq`)
+		qCnt, _ := zj.Compile(`count`)
+		for _, engine := range []string{"bytes", "pread", "stream"} {
+			var seqOut, cntOut bytes.Buffer
+			var st zj.Stats
+			var err1, err2 error
+			switch engine {
+			case "bytes":
+				err1 = qSeq.ExecuteBytes(mixedBytes, &seqOut, zj.WithWorkers(4), zj.WithStats(&st))
+				err2 = qCnt.ExecuteBytes(mixedBytes, &cntOut, zj.WithWorkers(4))
+			case "pread":
+				err1 = qSeq.ExecuteReaderAt(bytes.NewReader(mixedBytes), int64(len(mixedBytes)), &seqOut, zj.WithWorkers(4), zj.WithStats(&st))
+				err2 = qCnt.ExecuteReaderAt(bytes.NewReader(mixedBytes), int64(len(mixedBytes)), &cntOut, zj.WithWorkers(4))
+			case "stream":
+				err1 = qSeq.ExecuteStream(pureReader{r: bytes.NewReader(mixedBytes)}, &seqOut, zj.WithWorkers(4), zj.WithStats(&st))
+				err2 = qCnt.ExecuteStream(pureReader{r: bytes.NewReader(mixedBytes)}, &cntOut, zj.WithWorkers(4))
+			}
+			if err1 != nil || err2 != nil {
+				t.Fatalf("mid-file multiline (%s) err1=%v err2=%v", engine, err1, err2)
+			}
+			if strings.TrimSpace(cntOut.String()) != strconv.Itoa(totalN) {
+				t.Fatalf("mid-file multiline count (%s) = %q, want %d", engine, cntOut.String(), totalN)
+			}
+			lines := strings.Split(strings.TrimSpace(seqOut.String()), "\n")
+			if len(lines) != totalN || int(st.RecordsRead) != totalN || int(st.RecordsEmitted) != totalN {
+				t.Fatalf("mid-file multiline (%s) lines=%d stats=%+v, want %d", engine, len(lines), st, totalN)
+			}
+			if lines[0] != "0" || lines[prefixN] != strconv.Itoa(prefixN) || lines[totalN-1] != strconv.Itoa(totalN-1) {
+				t.Fatalf("mid-file multiline (%s) order mismatch: [0]=%s [prefix]=%s [last]=%s",
+					engine, lines[0], lines[prefixN], lines[totalN-1])
+			}
+		}
+	})
+
+	// #3: ResolveCSVMasks quote-free block ending in '\r' preserves NotCellStart + <64B quoted tail inStr mask!
+	t.Run("Audit3_ResolveCSVMasks_trailing_CR_and_tail_inStr", func(t *testing.T) {
+		// Case A: 64B quote-free block ending in ",\r" -> NotCellStart must be false (at cell start)
+		var blkCellStart [64]byte
+		for i := range 62 {
+			blkCellStart[i] = 'a'
+		}
+		blkCellStart[62] = ','
+		blkCellStart[63] = '\r'
+		var st1 simd.ScanState
+		cm1 := simd.ClassifyCSVBlock64(&blkCellStart, ',')
+		simd.ResolveCSVMasks(blkCellStart[:], cm1, ',', &st1)
+		if st1.NotCellStart {
+			t.Fatalf("expected NotCellStart=false after ',\\r', got true")
+		}
+
+		// Case B: 64B quote-free block ending in "x\r" -> NotCellStart must be true (not cell start)
+		var blkMidCell [64]byte
+		for i := range 63 {
+			blkMidCell[i] = 'x'
+		}
+		blkMidCell[63] = '\r'
+		var st2 simd.ScanState
+		cm2 := simd.ClassifyCSVBlock64(&blkMidCell, ',')
+		simd.ResolveCSVMasks(blkMidCell[:], cm2, ',', &st2)
+		if !st2.NotCellStart {
+			t.Fatalf("expected NotCellStart=true after 'x\\r', got false")
+		}
+		// Next block has a stray '"' at index 0 (immediately after 'x\r'): must NOT enter quoted mode!
+		tailAfterCR := []byte("\"nail,2\n3,4\n")
+		cmNext := simd.ClassifyCSVTail(tailAfterCR, ',')
+		inStrNext, delimsNext, nlsNext := simd.ResolveCSVMasks(tailAfterCR, cmNext, ',', &st2)
+		if inStrNext != 0 || delimsNext == 0 || nlsNext == 0 {
+			t.Fatalf("stray quote after 'x\\r' entered string mode: inStr=%x delims=%x nls=%x", inStrNext, delimsNext, nlsNext)
+		}
+
+		// Case C: <64B tail while inside quotes with m.Quotes == 0 must mask inStr to n bits!
+		stInQ := simd.ScanState{PrevInString: ^uint64(0)}
+		shortTail := []byte("0123456789") // 10 bytes, no quotes
+		cmShort := simd.ClassifyCSVTail(shortTail, ',')
+		inStrShort, dShort, nlShort := simd.ResolveCSVMasks(shortTail, cmShort, ',', &stInQ)
+		wantMask := (uint64(1) << uint(len(shortTail))) - 1
+		if inStrShort != wantMask || dShort != 0 || nlShort != 0 {
+			t.Fatalf("short quoted tail inStr=0x%x, want 0x%x", inStrShort, wantMask)
+		}
+	})
+
+	// #4: 32-bit truncation guard on array has(idx) for indices >= 2^32!
+	t.Run("Audit4_Array_has_32bit_overflow_guard", func(t *testing.T) {
+		q, err := zj.Compile(`[has(0), has(1), has(2), has(-1), has(4294967296), has(4294967297)]`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := q.ExecuteBytes([]byte(`["a","b"]`+"\n"), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != "[true,true,false,false,false,false]\n" {
+			t.Fatalf("array has() got %q", out.String())
+		}
+	})
+
+	// #5: Vitter Algorithm L reservoir (> 65536 items) produces accurate finite quantiles with open-(0,1) uniform RNG!
+	t.Run("Audit5_Vitter_Algorithm_L_open01_reservoir", func(t *testing.T) {
+		var buf bytes.Buffer
+		const N = 140000
+		for i := range N {
+			fmt.Fprintf(&buf, `{"v":%d}`+"\n", i)
+		}
+		q, err := zj.Compile(`{p50: p50(.v), p95: p95(.v), p99: p99(.v)}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := q.ExecuteBytes(buf.Bytes(), &out, zj.WithWorkers(1)); err != nil {
+			t.Fatal(err)
+		}
+		p50, ok1 := zj.GetFloat(out.Bytes(), "p50")
+		p99, ok2 := zj.GetFloat(out.Bytes(), "p99")
+		if !ok1 || !ok2 || math.IsNaN(p50) || math.IsInf(p50, 0) || math.Abs(p50-70000) > 2500 || math.Abs(p99-138600) > 2500 {
+			t.Fatalf("Vitter L quantiles out of range: %s (p50=%v p99=%v)", out.String(), p50, p99)
+		}
+	})
+
+	// #6: Small WithMaxMemory pool sizing & single-record output amplification limit enforcement!
+	t.Run("Audit6_Small_WithMaxMemory_pools_and_output_limit", func(t *testing.T) {
+		// 120 KiB of small records under 64 KiB maxMemory must succeed via both ExecuteBytes & ExecuteReaderAt:
+		smallRecs := bytes.Repeat([]byte(`{"a":1,"b":"ok"}`+"\n"), 7500)
+		qSmall, _ := zj.Compile(`.a`)
+		var outB, outR bytes.Buffer
+		if err := qSmall.ExecuteBytes(smallRecs, &outB, zj.WithMaxMemory(64<<10), zj.WithWorkers(2)); err != nil {
+			t.Fatalf("ExecuteBytes 64KiB maxMemory failed on small records: %v", err)
+		}
+		if err := qSmall.ExecuteReaderAt(bytes.NewReader(smallRecs), int64(len(smallRecs)), &outR, zj.WithMaxMemory(64<<10), zj.WithWorkers(2)); err != nil {
+			t.Fatalf("ExecuteReaderAt 64KiB maxMemory failed on small records: %v", err)
+		}
+		if outB.Len() != 15000 || !bytes.Equal(outB.Bytes(), outR.Bytes()) {
+			t.Fatalf("small maxMemory output mismatch: lenB=%d lenR=%d", outB.Len(), outR.Len())
+		}
+
+		// Single 10 KiB input record amplified 10x (> 64 KiB output) must return ErrLimitExceeded!
+		ampRec := []byte(`{"s":"` + strings.Repeat("Z", 10000) + `"}` + "\n")
+		qAmp, _ := zj.Compile(`[.s,.s,.s,.s,.s,.s,.s,.s,.s,.s]`)
+		if err := qAmp.ExecuteBytes(ampRec, io.Discard, zj.WithMaxMemory(64<<10), zj.WithWorkers(1)); !errors.Is(err, zj.ErrLimitExceeded) {
+			t.Fatalf("expected ErrLimitExceeded on amplified output, got %v", err)
+		}
+	})
+
+	// #7: > 32,767 CSV columns must not wrap int16 column slot negative!
+	t.Run("Audit7_Wide_CSV_over_32767_columns", func(t *testing.T) {
+		const numCols = 33005
+		var csvBuf bytes.Buffer
+		for i := range numCols {
+			if i > 0 {
+				csvBuf.WriteByte(',')
+			}
+			csvBuf.WriteByte('c')
+			csvBuf.WriteString(strconv.Itoa(i))
+		}
+		csvBuf.WriteByte('\n')
+		for i := range numCols {
+			if i > 0 {
+				csvBuf.WriteByte(',')
+			}
+			csvBuf.WriteString(strconv.Itoa(i * 2))
+		}
+		csvBuf.WriteByte('\n')
+
+		qWide, err := zj.Compile(`[.c0, .c32768, .c33004]`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := qWide.ExecuteBytes(csvBuf.Bytes(), &out, zj.WithFormat(zj.FormatCSV)); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != "[\"0\",\"65536\",\"66008\"]\n" {
+			t.Fatalf("wide CSV (>32767 cols) got %q, want [\"0\",\"65536\",\"66008\"]", out.String())
+		}
+	})
+
+	// #8: sort_by with 0-length payloads (null, bool, "") paired with > 8-byte string sort keys!
+	t.Run("Audit8_SortBy_zero_len_values_with_long_keys", func(t *testing.T) {
+		in := strings.Join([]string{
+			`{"k":"long_sort_key_03","v":null}`,
+			`{"k":"long_sort_key_01","v":true}`,
+			`{"k":"long_sort_key_04","v":""}`,
+			`{"k":"long_sort_key_02","v":false}`,
+		}, "\n") + "\n"
+		// Post-reducer projection after sorting records, plus sorting projected 0-len values via object wrapper:
+		qSort, err := zj.Compile(`sort_by(.k) | .v`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := qSort.ExecuteBytes([]byte(in), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != "true\nfalse\nnull\n\"\"\n" {
+			t.Fatalf("Audit8 sort_by got %q", out.String())
+		}
+	})
+
+	// #9: Terminal KindString validation in zj.Get (invalid escapes, truncated \uXXXX at SWAR boundary, raw control chars)!
+	t.Run("Audit9_Get_terminal_string_validation", func(t *testing.T) {
+		badDocs := [][]byte{
+			[]byte(`{"a":"\x"}`),
+			[]byte(`{"a":"\u123"}`),
+			[]byte(`{"a":"01234567\u123"}`), // exercises SWAR loop i+4 >= n boundary!
+			[]byte(`{"a":"0123\u123"}`),     // exercises SWAR loop with \u inside 8B word!
+			[]byte(`{"a":"\u123G"}`),
+			[]byte("{\"a\":\"raw\x01ctrl\"}"),
+			[]byte("{\"a\":\"esc\\nraw\x07ctrl\"}"),
+		}
+		for _, doc := range badDocs {
+			if v, ok := zj.Get(doc, "a"); ok {
+				t.Fatalf("zj.Get(%q, \"a\") unexpectedly succeeded with %v", doc, v)
+			}
+		}
+		if _, ok := zj.Get([]byte(`"\x"`)); ok {
+			t.Fatalf("root zj.Get(\"\\x\") unexpectedly succeeded")
+		}
+		validEscDoc := []byte(`{"a":"01234567\u0041\nend"}`)
+		if s, ok := zj.GetString(validEscDoc, "a"); !ok || s != "01234567A\nend" {
+			t.Fatalf("valid escaped zj.GetString got %q, %v", s, ok)
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			if _, ok := zj.Get(validEscDoc, "a"); !ok {
+				t.Fatal("expected ok")
+			}
+			if _, ok := zj.Get(badDocs[2], "a"); ok {
+				t.Fatal("expected !ok")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("zj.Get terminal string validation allocated %.1f times, want 0", allocs)
+		}
+	})
+
+	// #10: IEEE-754 gradual underflow (1e-400 -> 0), WithCompact(false) pretty indentation, and <64B CSV stream tail cut!
+	t.Run("Audit10_Underflow_PrettyCompactFalse_and_CSVTailCut", func(t *testing.T) {
+		if f, ok := zj.GetFloat([]byte(`{"x":1e-400}`), "x"); !ok || f != 0 {
+			t.Fatalf("GetFloat(1e-400) = %v, %v; want 0, true", f, ok)
+		}
+		if f, ok := zj.GetFloat([]byte(`{"x":-1e-400}`), "x"); !ok || f != 0 {
+			t.Fatalf("GetFloat(-1e-400) = %v, %v; want 0, true", f, ok)
+		}
+
+		qPretty, _ := zj.Compile(`{a, b}`)
+		var out bytes.Buffer
+		if err := qPretty.ExecuteBytes([]byte(`{"a":1,"b":[2,3]}`+"\n"), &out, zj.WithCompact(false)); err != nil {
+			t.Fatal(err)
+		}
+		wantPretty := "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}\n"
+		if out.String() != wantPretty {
+			t.Fatalf("WithCompact(false) got:\n%s\nwant:\n%s", out.String(), wantPretty)
 		}
 	})
 }

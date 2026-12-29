@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -19,7 +21,7 @@ import (
 	"github.com/townsendmerino/zj/internal/simd"
 )
 
-// Format specifies the input wire format for ExecuteBytes and ExecuteStream.
+// Format specifies the input wire format for ExecuteBytes, ExecuteReaderAt, and ExecuteStream.
 type Format uint8
 
 const (
@@ -151,9 +153,24 @@ func defaultConfig(opts []Option) execConfig {
 }
 
 const (
-	defaultChunkSize = 2 << 20 // 2 MiB L2-friendly worker shard size
-	maxExactQuantile = 65536   // exact sample cap per group bucket (512 KiB) before reservoir sampling
+	defaultChunkSize   = 2 << 20 // 2 MiB L2-friendly worker shard size
+	preadChunkSize     = 1 << 20 // 1 MiB virtual pread range size
+	preadLookahead     = 64 << 10
+	outBufPoolCap      = 256 << 10
+	maxPooledOutBufCap = 1 << 20
+	preadPoolBufCap    = preadChunkSize + preadLookahead
+	maxExactQuantile   = 65536 // exact sample cap per group bucket (512 KiB; power of 2)
 )
+
+var errEmbeddedCSVNewline = errors.New("zj: embedded CSV newline in virtual chunk")
+
+type multiLineJSONError struct {
+	relOff int
+}
+
+func (e *multiLineJSONError) Error() string {
+	return "zj: multi-line JSON record in JSONL shard"
+}
 
 type errBox struct {
 	err error
@@ -161,9 +178,101 @@ type errBox struct {
 
 var outBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 0, 256<<10)
+		b := make([]byte, 0, outBufPoolCap)
 		return &b
 	},
+}
+
+var peekBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, preadLookahead)
+		return &b
+	},
+}
+
+var preadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, preadPoolBufCap)
+		return &b
+	},
+}
+
+func getOutBuf(maxMem int64) (*[]byte, []byte) {
+	if maxMem <= 0 || int64(outBufPoolCap) <= maxMem/2 {
+		bp := outBufPool.Get().(*[]byte)
+		return bp, (*bp)[:0]
+	}
+	initCap := int(max(int64(1024), min(int64(outBufPoolCap), maxMem/4)))
+	b := make([]byte, 0, initCap)
+	return &b, b
+}
+
+func putOutBuf(bp *[]byte, cur []byte) {
+	if bp != nil && cap(cur) >= outBufPoolCap && cap(cur) <= maxPooledOutBufCap {
+		*bp = cur[:0]
+		outBufPool.Put(bp)
+	}
+}
+
+func outFlushThreshold(maxMem int64) int {
+	if maxMem > 0 && maxMem < int64(outBufPoolCap)*2 {
+		return int(max(int64(1024), maxMem/2))
+	}
+	return outBufPoolCap
+}
+
+func getPeekBuf(wantCap int, maxMem int64) (*[]byte, []byte) {
+	if wantCap <= preadLookahead && (maxMem <= 0 || int64(preadLookahead) <= maxMem/2) {
+		bp := peekBufPool.Get().(*[]byte)
+		if cap(*bp) >= wantCap {
+			return bp, (*bp)[:wantCap]
+		}
+		peekBufPool.Put(bp)
+	}
+	b := make([]byte, wantCap)
+	return nil, b
+}
+
+func putPeekBuf(bp *[]byte, cur []byte) {
+	if bp != nil && cap(cur) >= preadLookahead && cap(cur) <= preadLookahead*2 {
+		*bp = cur[:preadLookahead]
+		peekBufPool.Put(bp)
+	}
+}
+
+func getPreadBuf(wantCap int, maxMem int64) (*[]byte, []byte) {
+	if wantCap <= preadPoolBufCap && (maxMem <= 0 || int64(preadPoolBufCap) <= maxMem/2) {
+		bp := preadBufPool.Get().(*[]byte)
+		if cap(*bp) >= wantCap {
+			return bp, (*bp)[:wantCap]
+		}
+		preadBufPool.Put(bp)
+	}
+	b := make([]byte, wantCap)
+	return nil, b
+}
+
+func putPreadBuf(bp *[]byte, cur []byte) {
+	if bp != nil && cap(cur) >= preadPoolBufCap && cap(cur) <= preadPoolBufCap*2 {
+		*bp = cur[:cap(cur)]
+		preadBufPool.Put(bp)
+	}
+}
+
+func adaptiveShardTarget(totalBytes, workers, maxChunk int) int {
+	if workers <= 1 || totalBytes <= 256<<10 {
+		return maxChunk
+	}
+	perWorker := (totalBytes + workers - 1) / workers
+	return max(256<<10, min(maxChunk, perWorker))
+}
+
+func adaptiveShardTarget64(totalBytes int64, workers int, maxChunk int64) int64 {
+	if workers <= 1 || totalBytes <= 256<<10 {
+		return maxChunk
+	}
+	perWorker := (totalBytes + int64(workers) - 1) / int64(workers)
+	return max(int64(256<<10), min(maxChunk, perWorker))
 }
 
 func stripUTF8BOM(b []byte) []byte {
@@ -173,8 +282,7 @@ func stripUTF8BOM(b []byte) []byte {
 	return b
 }
 
-// readUntilFullOrEOF fills buf up to len(buf) or genuine io.EOF, never swallowing io.ErrUnexpectedEOF
-// or transient upstream reader errors.
+// readUntilFullOrEOF fills buf up to len(buf) or genuine io.EOF, never swallowing io.ErrUnexpectedEOF.
 func readUntilFullOrEOF(r io.Reader, buf []byte) (n int, eof bool, err error) {
 	for n < len(buf) {
 		nr, rerr := r.Read(buf[n:])
@@ -187,6 +295,32 @@ func readUntilFullOrEOF(r io.Reader, buf []byte) (n int, eof bool, err error) {
 		}
 	}
 	return n, false, nil
+}
+
+func readAtFull(ra io.ReaderAt, buf []byte, off, fileSize int64) (int, error) {
+	if off >= fileSize {
+		return 0, nil
+	}
+	want := len(buf)
+	if rem := fileSize - off; rem < int64(want) {
+		want = int(rem)
+	}
+	buf = buf[:want]
+	total := 0
+	for total < want {
+		n, err := ra.ReadAt(buf[total:], off+int64(total))
+		total += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return total, nil
 }
 
 // ExecuteBytes evaluates q over an in-memory or memory-mapped byte slice and streams formatted output to w.
@@ -223,6 +357,1030 @@ func (q *Query) ExecuteBytes(data []byte, w io.Writer, opts ...Option) error {
 	})
 }
 
+// ExecuteReaderAt evaluates q over a seekable/random-access input of size bytes using a lock-free
+// bounded ring of workers recycling 1 MiB + 64 KiB pread buffers (~16-18 MiB constant Peak RSS).
+func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ...Option) error {
+	cfg := defaultConfig(opts)
+	if err := cfg.ctx.Err(); err != nil {
+		return err
+	}
+	if cfg.nullInput {
+		return q.execSingleNull(w, &cfg)
+	}
+	if size <= 0 {
+		if q.hasAgg {
+			return q.execEmptyAgg(w, &cfg)
+		}
+		return nil
+	}
+
+	peekCap := int(min(size, int64(preadLookahead)))
+	if cfg.maxMemory > 0 && int64(peekCap) > cfg.maxMemory {
+		peekCap = int(max(int64(4096), cfg.maxMemory/2))
+		peekCap = int(min(int64(peekCap), size))
+	}
+	peekPtr, peekRaw := getPeekBuf(peekCap, cfg.maxMemory)
+	defer func() { putPeekBuf(peekPtr, peekRaw) }()
+	nPeek, err := readAtFull(ra, peekRaw, 0, size)
+	if err != nil {
+		return err
+	}
+	if nPeek == 0 {
+		if q.hasAgg {
+			return q.execEmptyAgg(w, &cfg)
+		}
+		return nil
+	}
+	if int64(nPeek) >= size {
+		return q.ExecuteBytes(peekRaw[:nPeek], w, opts...)
+	}
+
+	baseOff := int64(0)
+	peek := peekRaw[:nPeek]
+	if len(peek) >= 3 && peek[0] == 0xEF && peek[1] == 0xBB && peek[2] == 0xBF {
+		baseOff = 3
+		peek = peek[3:]
+	}
+	fmtMode := detectFormat(peek, cfg.format)
+
+	// Delegate inputs requiring stateful cross-chunk framing (quoted CSV, FormatJSON, top-level .[], multi-line pretty JSON)
+	// directly to the bounded-memory streaming engines over io.SectionReader.
+	switch fmtMode {
+	case FormatJSON:
+		return q.execMultiLineJSONStream(peek, int64(nPeek), io.NewSectionReader(ra, int64(nPeek), size-int64(nPeek)), w, &cfg)
+	case FormatCSV:
+		if bytes.IndexByte(peek, '"') >= 0 || (cfg.csvHeader && bytes.IndexByte(peek, '\n') < 0) {
+			return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, opts...)
+		}
+	case FormatTSV:
+		if cfg.csvHeader && bytes.IndexByte(peek, '\n') < 0 {
+			return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, opts...)
+		}
+	case FormatJSONL:
+		if cfg.format == FormatAuto {
+			if !q.canParallelPreadJSONL(peek) {
+				return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, opts...)
+			}
+		} else {
+			pos := skipWS(peek, 0)
+			if pos >= len(peek) || bytes.IndexByte(peek[pos:], '\n') < 0 || (peek[pos] == '[' && q.elemSubQuery != nil && isLikelySingleTopArray(peek[pos:])) {
+				return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, opts...)
+			}
+		}
+	}
+
+	dataStart := baseOff
+	var headerMap map[string]int
+	var headerNames []string
+	var slotCols [64]int32
+	maxCol := math.MaxInt
+	delim := byte(',')
+	rfcQuotes := false
+	if fmtMode == FormatCSV {
+		rfcQuotes = true
+	} else if fmtMode == FormatTSV {
+		delim = '\t'
+	}
+
+	if fmtMode == FormatCSV || fmtMode == FormatTSV {
+		if cfg.csvHeader {
+			nl := bytes.IndexByte(peek, '\n')
+			firstRow := bytes.TrimRight(peek[:nl], "\r")
+			if cfg.maxMemory > 0 && int64(len(firstRow)) > cfg.maxMemory {
+				return ErrLimitExceeded
+			}
+			if len(firstRow) > 0 {
+				cols := parseTabularCells(firstRow, delim, rfcQuotes, nil)
+				headerMap = make(map[string]int, len(cols))
+				headerNames = make([]string, len(cols))
+				for i, c := range cols {
+					name, _ := c.String()
+					headerNames[i] = name
+					headerMap[name] = i
+				}
+				dataStart = baseOff + int64(nl) + 1
+			}
+		}
+		slotCols, maxCol = q.bindCSVColumns(headerMap)
+	}
+
+	if cfg.stats != nil {
+		cfg.stats.BytesRead = size
+	}
+	if dataStart >= size {
+		if q.hasAgg {
+			return q.execEmptyAgg(w, &cfg)
+		}
+		return nil
+	}
+
+	vChunk := adaptiveShardTarget64(size-dataStart, cfg.workers, preadChunkSize)
+	if cfg.maxMemory > 0 {
+		vChunk = min(vChunk, max(int64(4096), cfg.maxMemory/4))
+	}
+	lookahead := min(int64(preadLookahead), vChunk)
+	numChunks := (size - dataStart + vChunk - 1) / vChunk
+	redIdx := q.firstReducerIdx()
+
+	// Sequential early-exit fast path for limit(N): reads only prefix chunks until limitN items match.
+	if redIdx >= 0 && q.stages[redIdx].kind == stageLimit {
+		wa := newWorkerAgg(&q.stages[redIdx], 0, cfg.maxMemory)
+		var memUsed atomic.Int64
+		wa.sharedMem = &memUsed
+		var ec evalCtx
+		var colBuf []Value
+		wbPtr, wBuf := getPreadBuf(int(vChunk+lookahead), cfg.maxMemory)
+		defer func() { putPreadBuf(wbPtr, wBuf) }()
+		var totalRead int64
+		for k := int64(0); k < numChunks; k++ {
+			if err := cfg.ctx.Err(); err != nil {
+				return err
+			}
+			if wa.collectedCount() >= q.stages[redIdx].limitN {
+				break
+			}
+			slice, _, realEnd, rerr := readSnappedPreadChunk(ra, k, numChunks, dataStart, size, vChunk, lookahead, cfg.maxMemory, &wBuf)
+			if rerr != nil {
+				return rerr
+			}
+			if len(slice) == 0 {
+				continue
+			}
+			if fmtMode == FormatCSV && bytes.IndexByte(slice, '"') >= 0 && csvChunkHasEmbeddedNewline(slice, ',') {
+				if cfg.stats != nil {
+					cfg.stats.BytesRead = 0
+				}
+				return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, opts...)
+			}
+			wa.beginShard(k)
+			var rd int64
+			if fmtMode == FormatCSV || fmtMode == FormatTSV {
+				rd, _, err = q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, redIdx, &ec, &colBuf, &cfg, nil, wa)
+			} else {
+				rd, _, err = q.processJSONLShard(slice, slice, realEnd >= size, redIdx, &ec, &cfg, nil, wa)
+			}
+			totalRead += rd
+			if err != nil {
+				var mlErr *multiLineJSONError
+				if errors.As(err, &mlErr) {
+					if cfg.stats != nil {
+						cfg.stats.BytesRead = 0
+					}
+					mlOpts := append(slices.Clone(opts), WithFormat(FormatJSON))
+					return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, mlOpts...)
+				}
+				return err
+			}
+		}
+		if cfg.stats != nil {
+			cfg.stats.RecordsRead += totalRead
+		}
+		return q.finishReducer(redIdx, []*workerAgg{wa}, w, &cfg)
+	}
+
+	workers := int(min(int64(cfg.workers), numChunks))
+	if cfg.maxMemory > 0 {
+		maxW := int(max(int64(1), cfg.maxMemory/max(int64(1), vChunk+lookahead+int64(outBufPoolCap))))
+		workers = min(workers, maxW)
+	}
+
+	// Parallel lock-free Reducer / GroupBy / SortBy / Reverse path using exactly O(workers) workerAggs & buffers.
+	if redIdx >= 0 {
+		aggs := make([]*workerAgg, workers)
+		var memUsed atomic.Int64
+		for i := range workers {
+			aggs[i] = newWorkerAgg(&q.stages[redIdx], i, cfg.maxMemory)
+			aggs[i].sharedMem = &memUsed
+		}
+		var nextChunk atomic.Int64
+		var firstErr atomic.Pointer[errBox]
+		var totalRead atomic.Int64
+		var wg sync.WaitGroup
+		for wIdx := range workers {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				wa := aggs[workerID]
+				var ec evalCtx
+				var colBuf []Value
+				wbPtr, wBuf := getPreadBuf(int(vChunk+lookahead), cfg.maxMemory)
+				defer func() { putPreadBuf(wbPtr, wBuf) }()
+				for {
+					if firstErr.Load() != nil {
+						return
+					}
+					if err := cfg.ctx.Err(); err != nil {
+						firstErr.CompareAndSwap(nil, &errBox{err: err})
+						return
+					}
+					k := nextChunk.Add(1) - 1
+					if k >= numChunks {
+						return
+					}
+					slice, _, realEnd, rerr := readSnappedPreadChunk(ra, k, numChunks, dataStart, size, vChunk, lookahead, cfg.maxMemory, &wBuf)
+					if rerr != nil {
+						firstErr.CompareAndSwap(nil, &errBox{err: rerr})
+						return
+					}
+					if len(slice) == 0 {
+						continue
+					}
+					if fmtMode == FormatCSV && bytes.IndexByte(slice, '"') >= 0 && csvChunkHasEmbeddedNewline(slice, ',') {
+						firstErr.CompareAndSwap(nil, &errBox{err: errEmbeddedCSVNewline})
+						return
+					}
+					wa.beginShard(k)
+					var rd int64
+					var perr error
+					if fmtMode == FormatCSV || fmtMode == FormatTSV {
+						rd, _, perr = q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, redIdx, &ec, &colBuf, &cfg, nil, wa)
+					} else {
+						rd, _, perr = q.processJSONLShard(slice, slice, realEnd >= size, redIdx, &ec, &cfg, nil, wa)
+					}
+					if perr != nil {
+						firstErr.CompareAndSwap(nil, &errBox{err: perr})
+						return
+					}
+					totalRead.Add(rd)
+				}
+			}(wIdx)
+		}
+		wg.Wait()
+		if eb := firstErr.Load(); eb != nil {
+			if errors.Is(eb.err, errEmbeddedCSVNewline) {
+				if cfg.stats != nil {
+					cfg.stats.BytesRead = 0
+				}
+				return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, opts...)
+			}
+			var mlErr *multiLineJSONError
+			if errors.As(eb.err, &mlErr) {
+				if cfg.stats != nil {
+					cfg.stats.BytesRead = 0
+				}
+				mlOpts := append(slices.Clone(opts), WithFormat(FormatJSON))
+				return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, mlOpts...)
+			}
+			return eb.err
+		}
+		if err := cfg.ctx.Err(); err != nil {
+			return err
+		}
+		if cfg.stats != nil {
+			cfg.stats.RecordsRead += totalRead.Load()
+		}
+		return q.finishReducer(redIdx, aggs, w, &cfg)
+	}
+
+	// Single-worker non-reducer fast path (1 recycled pread buffer + 1 pooled outBuf):
+	if workers == 1 {
+		bufPtr, out := getOutBuf(cfg.maxMemory)
+		defer func() { putOutBuf(bufPtr, out) }()
+		var ec evalCtx
+		var colBuf []Value
+		wbPtr, wBuf := getPreadBuf(int(vChunk+lookahead), cfg.maxMemory)
+		defer func() { putPreadBuf(wbPtr, wBuf) }()
+		var totalRead, totalEmitted int64
+		for k := int64(0); k < numChunks; k++ {
+			if err := cfg.ctx.Err(); err != nil {
+				return err
+			}
+			slice, realStart, realEnd, rerr := readSnappedPreadChunk(ra, k, numChunks, dataStart, size, vChunk, lookahead, cfg.maxMemory, &wBuf)
+			if rerr != nil {
+				return rerr
+			}
+			if len(slice) == 0 {
+				continue
+			}
+			if fmtMode == FormatCSV && bytes.IndexByte(slice, '"') >= 0 && csvChunkHasEmbeddedNewline(slice, ',') {
+				return q.finishTailViaStream(ra, realStart, size, fmtMode, headerMap, headerNames, &slotCols, maxCol, w, &cfg, totalRead, totalEmitted)
+			}
+			var rd, em int64
+			var perr error
+			if fmtMode == FormatCSV || fmtMode == FormatTSV {
+				rd, em, perr = q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, len(q.stages), &ec, &colBuf, &cfg, &out, nil)
+			} else {
+				rd, em, perr = q.processJSONLShard(slice, slice, realEnd >= size, len(q.stages), &ec, &cfg, &out, nil)
+			}
+			if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+				return ErrLimitExceeded
+			}
+			var mlErr *multiLineJSONError
+			if errors.As(perr, &mlErr) {
+				totalRead += rd
+				totalEmitted += em
+				if len(out) > 0 {
+					if _, werr := w.Write(out); werr != nil {
+						return werr
+					}
+					out = out[:0]
+				}
+				return q.finishMultiLineTailViaReaderAt(ra, realStart+int64(mlErr.relOff), size, w, &cfg, totalRead, totalEmitted)
+			}
+			if perr != nil {
+				return perr
+			}
+			totalRead += rd
+			totalEmitted += em
+			if len(out) > 0 {
+				if _, werr := w.Write(out); werr != nil {
+					return werr
+				}
+				out = out[:0]
+			}
+		}
+		if err := cfg.ctx.Err(); err != nil {
+			return err
+		}
+		if cfg.stats != nil {
+			cfg.stats.RecordsRead += totalRead
+			cfg.stats.RecordsEmitted += totalEmitted
+		}
+		return nil
+	}
+
+	// Parallel ordered streaming pread ring: workers reuse private 1 MiB + 64 KiB input buffers;
+	// output buffers flush to w in strict sequential chunk order 0, 1, 2, ...
+	window := workers * 2
+	if cfg.maxMemory > 0 {
+		maxWin := int(max(int64(1), min(int64(window), cfg.maxMemory/int64(outBufPoolCap))))
+		window = maxWin
+		workers = min(workers, window)
+	}
+	sem := make(chan struct{}, window)
+	resCh := make(chan chunkResult, window)
+	ctx, cancel := context.WithCancel(cfg.ctx)
+	defer cancel()
+
+	var nextChunk atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var ec evalCtx
+			var colBuf []Value
+			wbPtr, wBuf := getPreadBuf(int(vChunk+lookahead), cfg.maxMemory)
+			defer func() { putPreadBuf(wbPtr, wBuf) }()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case sem <- struct{}{}:
+				}
+				k := nextChunk.Add(1) - 1
+				if k >= numChunks {
+					<-sem
+					return
+				}
+				slice, realStart, realEnd, rerr := readSnappedPreadChunk(ra, k, numChunks, dataStart, size, vChunk, lookahead, cfg.maxMemory, &wBuf)
+				if rerr != nil {
+					select {
+					case resCh <- chunkResult{idx: k, startOff: realStart, endOff: realEnd, err: rerr}:
+					case <-ctx.Done():
+						<-sem
+					}
+					return
+				}
+				if fmtMode == FormatCSV && len(slice) > 0 && bytes.IndexByte(slice, '"') >= 0 && csvChunkHasEmbeddedNewline(slice, ',') {
+					select {
+					case resCh <- chunkResult{idx: k, startOff: realStart, endOff: realEnd, err: errEmbeddedCSVNewline}:
+					case <-ctx.Done():
+						<-sem
+					}
+					return
+				}
+				bp, buf := getOutBuf(cfg.maxMemory)
+				var rd, em int64
+				var perr error
+				if len(slice) > 0 {
+					if fmtMode == FormatCSV || fmtMode == FormatTSV {
+						rd, em, perr = q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, len(q.stages), &ec, &colBuf, &cfg, &buf, nil)
+					} else {
+						rd, em, perr = q.processJSONLShard(slice, slice, realEnd >= size, len(q.stages), &ec, &cfg, &buf, nil)
+					}
+					if cfg.maxMemory > 0 && int64(len(buf)) > cfg.maxMemory {
+						perr = ErrLimitExceeded
+					}
+				}
+				*bp = buf
+				select {
+				case resCh <- chunkResult{idx: k, bufPtr: bp, read: rd, emitted: em, startOff: realStart, endOff: realEnd, err: perr}:
+				case <-ctx.Done():
+					putOutBuf(bp, buf)
+					<-sem
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+
+	pending := make(map[int64]chunkResult, window)
+	expect := int64(0)
+	var totalRead, totalEmitted int64
+	var retErr error
+	fallbackChunk := int64(-1)
+	fallbackMultiLine := false
+	fallbackRelOff := 0
+	flushedEndOff := dataStart
+
+	for r := range resCh {
+		var mlErr *multiLineJSONError
+		if errors.Is(r.err, errEmbeddedCSVNewline) {
+			if fallbackChunk < 0 || r.idx < fallbackChunk {
+				fallbackChunk = r.idx
+				fallbackMultiLine = false
+				fallbackRelOff = 0
+			}
+		} else if errors.As(r.err, &mlErr) {
+			if fallbackChunk < 0 || r.idx < fallbackChunk {
+				fallbackChunk = r.idx
+				fallbackMultiLine = true
+				fallbackRelOff = mlErr.relOff
+			}
+		} else if r.err != nil && retErr == nil {
+			retErr = r.err
+			cancel()
+		}
+		pending[r.idx] = r
+		for {
+			if fallbackChunk >= 0 && !fallbackMultiLine && expect == fallbackChunk {
+				cancel()
+				break
+			}
+			cur, ok := pending[expect]
+			if !ok {
+				break
+			}
+			delete(pending, expect)
+			expect++
+			if fallbackChunk >= 0 && fallbackMultiLine && cur.idx == fallbackChunk {
+				flushedEndOff = cur.startOff + int64(fallbackRelOff)
+			} else if cur.endOff > flushedEndOff {
+				flushedEndOff = cur.endOff
+			}
+			if cur.bufPtr != nil {
+				out := *cur.bufPtr
+				if retErr == nil && (fallbackChunk < 0 || cur.idx < fallbackChunk || (fallbackMultiLine && cur.idx == fallbackChunk)) {
+					totalRead += cur.read
+					totalEmitted += cur.emitted
+					if len(out) > 0 {
+						if _, werr := w.Write(out); werr != nil {
+							retErr = werr
+							cancel()
+						}
+					}
+				}
+				putOutBuf(cur.bufPtr, out)
+			}
+			<-sem
+			if fallbackChunk >= 0 && fallbackMultiLine && cur.idx == fallbackChunk {
+				cancel()
+				break
+			}
+		}
+	}
+	for _, rem := range pending {
+		if rem.bufPtr != nil {
+			putOutBuf(rem.bufPtr, *rem.bufPtr)
+		}
+	}
+	if retErr != nil {
+		return retErr
+	}
+	if fallbackChunk >= 0 {
+		if fallbackMultiLine {
+			return q.finishMultiLineTailViaReaderAt(ra, flushedEndOff, size, w, &cfg, totalRead, totalEmitted)
+		}
+		return q.finishTailViaStream(ra, flushedEndOff, size, fmtMode, headerMap, headerNames, &slotCols, maxCol, w, &cfg, totalRead, totalEmitted)
+	}
+	if err := cfg.ctx.Err(); err != nil {
+		return err
+	}
+	if cfg.stats != nil {
+		cfg.stats.RecordsRead += totalRead
+		cfg.stats.RecordsEmitted += totalEmitted
+	}
+	return nil
+}
+
+func (q *Query) finishTailViaStream(ra io.ReaderAt, offset, size int64, fmtMode Format, headerMap map[string]int, headerNames []string, slotCols *[64]int32, maxCol int, w io.Writer, cfg *execConfig, prevRead, prevEmitted int64) error {
+	if cfg.stats != nil {
+		cfg.stats.RecordsRead += prevRead
+		cfg.stats.RecordsEmitted += prevEmitted
+	}
+	if offset >= size {
+		return nil
+	}
+	sr := io.NewSectionReader(ra, offset, size-offset)
+	tailCfg := *cfg
+	tailCfg.csvHeader = false
+	var tailStats Stats
+	if cfg.stats != nil {
+		tailCfg.stats = &tailStats
+	}
+	err := q.execStreamingChunksWithHeader(nil, 0, sr, fmtMode, headerMap, headerNames, slotCols, maxCol, w, &tailCfg)
+	if err != nil {
+		return err
+	}
+	if cfg.stats != nil {
+		cfg.stats.RecordsRead += tailStats.RecordsRead
+		cfg.stats.RecordsEmitted += tailStats.RecordsEmitted
+	}
+	return nil
+}
+
+func (q *Query) finishMultiLineTailViaReaderAt(ra io.ReaderAt, offset, size int64, w io.Writer, cfg *execConfig, prevRead, prevEmitted int64) error {
+	if cfg.stats != nil {
+		cfg.stats.RecordsRead += prevRead
+		cfg.stats.RecordsEmitted += prevEmitted
+	}
+	if offset >= size {
+		return nil
+	}
+	sr := io.NewSectionReader(ra, offset, size-offset)
+	tailCfg := *cfg
+	var tailStats Stats
+	if cfg.stats != nil {
+		tailCfg.stats = &tailStats
+	}
+	if err := q.execMultiLineJSONStream(nil, 0, sr, w, &tailCfg); err != nil {
+		return err
+	}
+	if cfg.stats != nil {
+		cfg.stats.RecordsRead += tailStats.RecordsRead
+		cfg.stats.RecordsEmitted += tailStats.RecordsEmitted
+	}
+	return nil
+}
+
+func (q *Query) canParallelPreadJSONL(peek []byte) bool {
+	return q.canParallelPreadJSONLAt(peek, peek, false)
+}
+
+func (q *Query) canParallelPreadJSONLAt(peek, fullFromZero []byte, fullAtEOF bool) bool {
+	pos := skipWS(peek, 0)
+	if pos >= len(peek) {
+		return false
+	}
+	if peek[pos] == '[' && q.elemSubQuery != nil && isLikelySingleTopArray(peek[pos:]) {
+		return false
+	}
+	nl := bytes.IndexByte(peek[pos:], '\n')
+	if nl < 0 {
+		return false
+	}
+	lastNL := bytes.LastIndexByte(peek, '\n')
+	off := pos
+	checkedLines := 0
+	for off <= lastNL {
+		relNL := bytes.IndexByte(peek[off:lastNL+1], '\n')
+		if relNL < 0 {
+			break
+		}
+		lineStart := off
+		line := peek[off : off+relNL]
+		off += relNL + 1
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		lp := skipHorizontalWS(line, 0)
+		if lp >= len(line) {
+			continue
+		}
+		checkedLines++
+		for lp < len(line) {
+			endV, ok := skipValueFast(line, lp)
+			if !ok {
+				if (line[lp] == '{' || line[lp] == '[') && probeMultiLineJSON(fullFromZero[lineStart+lp:], fullAtEOF) {
+					return false
+				}
+				break
+			}
+			nextLP := skipHorizontalWS(line, endV)
+			if nextLP < len(line) && !lineRemainderValidJSONValues(line[nextLP:], false) {
+				break
+			}
+			lp = nextLP
+		}
+	}
+	return checkedLines > 0
+}
+
+const (
+	mlObjKeyOrEnd uint8 = iota
+	mlObjKey
+	mlObjColon
+	mlObjVal
+	mlObjCommaOrEnd
+	mlArrValOrEnd
+	mlArrVal
+	mlArrCommaOrEnd
+)
+
+const maxMultiLineProbeDepth = 256
+
+func skipWSTrackNL(b []byte, pos int, sawNL *bool) int {
+	for pos < len(b) {
+		c := b[pos]
+		if c > ' ' {
+			break
+		}
+		if c == '\n' {
+			*sawNL = true
+		} else if c != ' ' && c != '\t' && c != '\r' {
+			break
+		}
+		pos++
+	}
+	return pos
+}
+
+func isTruncatedValidString(b []byte, pos int) bool {
+	n := len(b)
+	if pos >= n || b[pos] != '"' {
+		return false
+	}
+	for i := pos + 1; i < n; i++ {
+		c := b[i]
+		if c < 0x20 || c == '"' {
+			return false
+		}
+		if c == '\\' {
+			i++
+			if i >= n {
+				return true
+			}
+			switch b[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				for k := 1; k <= 4 && i+k < n; k++ {
+					hc := b[i+k]
+					if !((hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f') || (hc >= 'A' && hc <= 'F')) {
+						return false
+					}
+				}
+				if i+4 >= n {
+					return true
+				}
+				i += 4
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// probeMultiLineJSON performs a fast zero-alloc RFC-8259 token-step check on rem (starting with '{' or '[').
+// Malformed JSONL inputs like "{\ngarbage\n" or "40000 x {\n" fail at the next token in O(1).
+func probeMultiLineJSON(rem []byte, atEOF bool) bool {
+	if len(rem) == 0 || (rem[0] != '{' && rem[0] != '[') {
+		return false
+	}
+	var objStack [maxMultiLineProbeDepth / 64]uint64
+	setObjBit := func(d int, isObj bool) {
+		w := uint(d) >> 6
+		b := uint(d) & 63
+		if isObj {
+			objStack[w] |= uint64(1) << b
+		} else {
+			objStack[w] &^= uint64(1) << b
+		}
+	}
+	isObjAt := func(d int) bool {
+		return (objStack[uint(d)>>6] & (uint64(1) << (uint(d) & 63))) != 0
+	}
+	commaStateFor := func(d int) uint8 {
+		if isObjAt(d) {
+			return mlObjCommaOrEnd
+		}
+		return mlArrCommaOrEnd
+	}
+
+	depth := 1
+	var expect uint8
+	if rem[0] == '{' {
+		setObjBit(0, true)
+		expect = mlObjKeyOrEnd
+	} else {
+		setObjBit(0, false)
+		expect = mlArrValOrEnd
+	}
+
+	sawNL := false
+	pos := 1
+	for depth > 0 {
+		pos = skipWSTrackNL(rem, pos, &sawNL)
+		if pos >= len(rem) {
+			return !atEOF
+		}
+		c := rem[pos]
+		switch expect {
+		case mlObjKeyOrEnd:
+			if c == '}' {
+				depth--
+				pos++
+				if depth == 0 {
+					return sawNL
+				}
+				expect = commaStateFor(depth - 1)
+				continue
+			}
+			if c != '"' {
+				return false
+			}
+			endS, okS := validateStringSpan(rem, pos)
+			if !okS {
+				return !atEOF && isTruncatedValidString(rem, pos)
+			}
+			pos = endS
+			expect = mlObjColon
+
+		case mlObjKey:
+			if c != '"' {
+				return false
+			}
+			endS, okS := validateStringSpan(rem, pos)
+			if !okS {
+				return !atEOF && isTruncatedValidString(rem, pos)
+			}
+			pos = endS
+			expect = mlObjColon
+
+		case mlObjColon:
+			if c != ':' {
+				return false
+			}
+			pos++
+			expect = mlObjVal
+
+		case mlObjCommaOrEnd:
+			if c == ',' {
+				pos++
+				expect = mlObjKey
+				continue
+			}
+			if c == '}' {
+				depth--
+				pos++
+				if depth == 0 {
+					return sawNL
+				}
+				expect = commaStateFor(depth - 1)
+				continue
+			}
+			return false
+
+		case mlArrCommaOrEnd:
+			if c == ',' {
+				pos++
+				expect = mlArrVal
+				continue
+			}
+			if c == ']' {
+				depth--
+				pos++
+				if depth == 0 {
+					return sawNL
+				}
+				expect = commaStateFor(depth - 1)
+				continue
+			}
+			return false
+
+		default: // mlObjVal, mlArrValOrEnd, mlArrVal
+			if expect == mlArrValOrEnd && c == ']' {
+				depth--
+				pos++
+				if depth == 0 {
+					return sawNL
+				}
+				expect = commaStateFor(depth - 1)
+				continue
+			}
+			switch c {
+			case '{':
+				if depth >= maxMultiLineProbeDepth {
+					return false
+				}
+				setObjBit(depth, true)
+				depth++
+				pos++
+				expect = mlObjKeyOrEnd
+			case '[':
+				if depth >= maxMultiLineProbeDepth {
+					return false
+				}
+				setObjBit(depth, false)
+				depth++
+				pos++
+				expect = mlArrValOrEnd
+			case '"':
+				endS, okS := validateStringSpan(rem, pos)
+				if !okS {
+					return !atEOF && isTruncatedValidString(rem, pos)
+				}
+				pos = endS
+				expect = commaStateFor(depth - 1)
+			case 't':
+				if pos+4 > len(rem) {
+					return !atEOF && bytes.HasPrefix([]byte("true"), rem[pos:])
+				}
+				if string(rem[pos:pos+4]) != "true" || !isJSONTerm(rem, pos+4) {
+					return false
+				}
+				pos += 4
+				expect = commaStateFor(depth - 1)
+			case 'f':
+				if pos+5 > len(rem) {
+					return !atEOF && bytes.HasPrefix([]byte("false"), rem[pos:])
+				}
+				if string(rem[pos:pos+5]) != "false" || !isJSONTerm(rem, pos+5) {
+					return false
+				}
+				pos += 5
+				expect = commaStateFor(depth - 1)
+			case 'n':
+				if pos+4 > len(rem) {
+					return !atEOF && bytes.HasPrefix([]byte("null"), rem[pos:])
+				}
+				if string(rem[pos:pos+4]) != "null" || !isJSONTerm(rem, pos+4) {
+					return false
+				}
+				pos += 4
+				expect = commaStateFor(depth - 1)
+			default:
+				if c == '-' || (c >= '0' && c <= '9') {
+					endN, okN := scanJSONNumberEnd(rem, pos)
+					if !okN {
+						return !atEOF && isTruncatedValidNumber(rem[pos:])
+					}
+					pos = endN
+					expect = commaStateFor(depth - 1)
+				} else {
+					return false
+				}
+			}
+		}
+	}
+	return sawNL
+}
+
+func isTruncatedValidNumber(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for i, c := range b {
+		if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || (c == '-' && (i == 0 || b[i-1] == 'e' || b[i-1] == 'E')) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func lineRemainderValidJSONValues(rem []byte, strict bool) bool {
+	p := skipHorizontalWS(rem, 0)
+	if p >= len(rem) {
+		return true
+	}
+	for p < len(rem) {
+		v, endV, ok := parseAt(rem, p)
+		if !ok {
+			return false
+		}
+		if strict && v.kind == KindString && !validStringValue(v) {
+			return false
+		}
+		p = skipHorizontalWS(rem, endV)
+	}
+	return true
+}
+
+func csvChunkHasEmbeddedNewline(slice []byte, delim byte) bool {
+	var st simd.ScanState
+	i := 0
+	n := len(slice)
+	for i+64 <= n {
+		blk := slice[i : i+64]
+		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
+		inStr, _, _ := simd.ResolveCSVMasks(blk, cm, delim, &st)
+		if (cm.Newlines & inStr) != 0 {
+			return true
+		}
+		i += 64
+	}
+	if i < n {
+		tail := slice[i:]
+		cm := simd.ClassifyCSVTail(tail, delim)
+		inStr, _, _ := simd.ResolveCSVMasks(tail, cm, delim, &st)
+		if (cm.Newlines & inStr) != 0 {
+			return true
+		}
+	}
+	return st.PrevInString != 0
+}
+
+// readSnappedPreadChunk reads the disjoint newline-snapped range [B(k), B(k+1)) for virtual chunk k.
+func readSnappedPreadChunk(ra io.ReaderAt, k, numChunks, dataStart, size, vChunk, lookahead, maxMem int64, wBuf *[]byte) ([]byte, int64, int64, error) {
+	vStart := dataStart + k*vChunk
+	if vStart >= size {
+		return nil, size, size, nil
+	}
+	vEnd := min(size, vStart+vChunk)
+	wantRead := int(min(size-vStart, vChunk+lookahead))
+	if cap(*wBuf) < wantRead {
+		*wBuf = make([]byte, wantRead)
+	}
+	buf := (*wBuf)[:wantRead]
+	n, err := readAtFull(ra, buf, vStart, size)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	buf = buf[:n]
+
+	localStart := 0
+	if k > 0 {
+		nl := bytes.IndexByte(buf, '\n')
+		if nl < 0 {
+			// No '\n' anywhere in [vStart, min(size, vEnd+lookahead)], so B(k) == B(k+1): empty chunk!
+			return nil, 0, 0, nil
+		}
+		localStart = nl + 1
+	}
+	realStart := vStart + int64(localStart)
+
+	if k == numChunks-1 || (vStart+int64(n) >= size && int64(n) <= vChunk) {
+		if localStart >= n {
+			return nil, realStart, realStart, nil
+		}
+		return buf[localStart:n], realStart, vStart + int64(n), nil
+	}
+
+	localVEnd := int(vEnd - vStart)
+	if localStart > localVEnd {
+		// First '\n' after vStart was already >= vEnd, so B(k) == B(k+1)!
+		return nil, realStart, realStart, nil
+	}
+	if localVEnd >= n {
+		return buf[localStart:n], realStart, vStart + int64(n), nil
+	}
+	if nlEnd := bytes.IndexByte(buf[localVEnd:], '\n'); nlEnd >= 0 {
+		localEnd := localVEnd + nlEnd + 1
+		return buf[localStart:localEnd], realStart, vStart + int64(localEnd), nil
+	}
+	if vStart+int64(n) >= size {
+		return buf[localStart:n], realStart, size, nil
+	}
+
+	// Rare oversized line (> lookahead) crossing vEnd: compact live prefix to index 0 and extend up to maxMem.
+	curLen := n - localStart
+	copy((*wBuf)[:curLen], buf[localStart:n])
+	fileOff := vStart + int64(n)
+	const step = 64 << 10
+	for fileOff < size {
+		rem := int(min(int64(step), size-fileOff))
+		if maxMem > 0 && int64(curLen)+1 > maxMem {
+			// Check whether the single unsplit tail line since the last '\n' exceeds maxMem:
+			tailStart := bytes.LastIndexByte((*wBuf)[:curLen], '\n') + 1
+			if int64(curLen-tailStart+1) > maxMem {
+				return nil, 0, 0, ErrLimitExceeded
+			}
+		}
+		if cap(*wBuf) < curLen+rem {
+			newCap := max(cap(*wBuf)*2, curLen+rem)
+			grown := make([]byte, newCap)
+			copy(grown, (*wBuf)[:curLen])
+			*wBuf = grown
+		}
+		ext := (*wBuf)[curLen : curLen+rem]
+		nr, rerr := readAtFull(ra, ext, fileOff, size)
+		if rerr != nil {
+			return nil, 0, 0, rerr
+		}
+		if nr == 0 {
+			break
+		}
+		if nl := bytes.IndexByte(ext[:nr], '\n'); nl >= 0 {
+			tailStart := bytes.LastIndexByte((*wBuf)[:curLen], '\n') + 1
+			if maxMem > 0 && int64((curLen+nl)-tailStart) > maxMem {
+				return nil, 0, 0, ErrLimitExceeded
+			}
+			endLen := curLen + nl + 1
+			return (*wBuf)[:endLen], realStart, fileOff + int64(nl) + 1, nil
+		}
+		curLen += nr
+		fileOff += int64(nr)
+	}
+	return (*wBuf)[:curLen], realStart, fileOff, nil
+}
+
 // ExecuteStream evaluates q over an arbitrary io.Reader in bounded streaming chunks and writes output to w.
 func (q *Query) ExecuteStream(r io.Reader, w io.Writer, opts ...Option) error {
 	cfg := defaultConfig(opts)
@@ -235,7 +1393,6 @@ func (q *Query) ExecuteStream(r io.Reader, w io.Writer, opts ...Option) error {
 
 	initCap64 := int64(defaultChunkSize)
 	if cfg.maxMemory > 0 {
-		// Keep initial peek buffer <= maxMemory/4 so carry + readScratch fits within maxMemory without 32-bit int overflow!
 		initCap64 = min(initCap64, max(int64(4096), cfg.maxMemory/4))
 	}
 	initBuf := make([]byte, int(initCap64))
@@ -257,30 +1414,33 @@ func (q *Query) ExecuteStream(r io.Reader, w io.Writer, opts ...Option) error {
 	fmtMode := detectFormat(firstChunk, cfg.format)
 
 	if fmtMode != FormatCSV && fmtMode != FormatTSV {
-		// Distinguish single-line NDJSON/JSONL (including JSONL of arrays `[1,2]\n[3,4]\n`)
-		// from multi-line pretty-printed JSON objects or a single top-level JSON array `[\n  {...}`!
+		if fmtMode == FormatJSON {
+			return q.execMultiLineJSONStream(firstChunk, int64(n0), r, w, &cfg)
+		}
 		pos := skipWS(firstChunk, 0)
-		if pos < len(firstChunk) {
-			nl := bytes.IndexByte(firstChunk[pos:], '\n')
-			isSingleLineNDJSON := false
-			if nl >= 0 {
-				firstLine := bytes.TrimRight(firstChunk[pos:pos+nl], "\r")
-				if endV, ok := skipValueFast(firstLine, 0); ok && endV > 0 {
-					// Line 1 starts with at least one complete self-contained JSON value!
-					// Check if there are further lines after `\n` (NDJSON) vs trailing whitespace only.
-					restPos := skipWS(firstChunk, pos+nl+1)
-					if restPos < len(firstChunk) {
-						isSingleLineNDJSON = true
-					}
-				}
-			}
-			if !isSingleLineNDJSON {
+		if pos >= len(firstChunk) {
+			return q.execMultiLineJSONStream(firstChunk, int64(n0), r, w, &cfg)
+		}
+		if cfg.format == FormatAuto {
+			if !q.canParallelPreadJSONL(firstChunk) {
 				return q.execMultiLineJSONStream(firstChunk, int64(n0), r, w, &cfg)
 			}
+		} else if bytes.IndexByte(firstChunk[pos:], '\n') < 0 || (firstChunk[pos] == '[' && q.elemSubQuery != nil && isLikelySingleTopArray(firstChunk[pos:])) {
+			return q.execMultiLineJSONStream(firstChunk, int64(n0), r, w, &cfg)
 		}
 	}
 
 	return q.execStreamingChunks(firstChunk, int64(n0), r, fmtMode, w, &cfg)
+}
+
+func isLikelySingleTopArray(b []byte) bool {
+	nl := bytes.IndexByte(b, '\n')
+	if nl < 0 {
+		return true
+	}
+	firstLine := bytes.TrimRight(b[:nl], "\r")
+	endV, ok := skipValueFast(firstLine, 0)
+	return !ok || endV == 0
 }
 
 func detectFormat(data []byte, requested Format) Format {
@@ -348,6 +1508,9 @@ func (q *Query) execSingleNull(w io.Writer, cfg *execConfig) error {
 	if err := q.evalStagesBounded(0, len(q.stages), NullValue(), &ec, cfg, &out, &emitted, nil); err != nil {
 		return err
 	}
+	if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+		return ErrLimitExceeded
+	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsEmitted += emitted
 	}
@@ -388,7 +1551,6 @@ func (q *Query) execJSONBytes(data []byte, w io.Writer, cfg *execConfig) error {
 		return nil
 	}
 
-	// Single top-level JSON array `[ ... ]` with leading `.[]`: use immutable pre-compiled elemSubQuery!
 	if data[pos] == '[' && q.elemSubQuery != nil {
 		end, ok := skipComposite(data, pos)
 		if ok && skipWS(data, end) == len(data) {
@@ -400,24 +1562,38 @@ func (q *Query) execJSONBytes(data []byte, w io.Writer, cfg *execConfig) error {
 		}
 	}
 
-	// Check upfront (before writing any output!) whether data is NDJSON/JSONL vs multi-line pretty JSON!
-	nl := bytes.IndexByte(data[pos:], '\n')
 	singleLineJSONL := false
-	if nl < 0 {
+	switch cfg.format {
+	case FormatJSON:
+		singleLineJSONL = false
+	case FormatJSONL:
 		singleLineJSONL = true
-	} else {
-		firstLine := bytes.TrimRight(data[pos:pos+nl], "\r")
-		if endV, ok := skipValueFast(firstLine, 0); ok && endV > 0 {
+	default:
+		nl := bytes.IndexByte(data[pos:], '\n')
+		if nl < 0 {
 			singleLineJSONL = true
-		} else if endMulti, okMulti := skipValueFast(data, pos); !okMulti || endMulti <= pos+nl {
-			// Line 1 is malformed (not a valid multi-line JSON value): run line-by-line so non-strict mode skips bad lines!
-			singleLineJSONL = true
+		} else {
+			probeWindow := data[pos:min(len(data), pos+preadLookahead)]
+			if bytes.IndexByte(probeWindow, '\n') < 0 {
+				firstLine := bytes.TrimRight(data[pos:pos+nl], "\r")
+				if endV, ok := skipValueFast(firstLine, 0); ok && endV > 0 {
+					singleLineJSONL = true
+				} else if !(firstLine[0] == '{' || firstLine[0] == '[') || !probeMultiLineJSON(data[pos:], true) {
+					singleLineJSONL = true
+				}
+			} else {
+				singleLineJSONL = q.canParallelPreadJSONLAt(probeWindow, data[pos:], true)
+			}
 		}
 	}
 
 	if singleLineJSONL {
-		shards := cutNewlineShards(data, defaultChunkSize)
-		return q.execJSONShards(shards, w, cfg)
+		target := adaptiveShardTarget(len(data), cfg.workers, defaultChunkSize)
+		if cfg.maxMemory > 0 {
+			target = min(target, int(max(int64(4096), cfg.maxMemory/4)))
+		}
+		shards := cutNewlineShards(data, target)
+		return q.execJSONShards(data, shards, w, cfg)
 	}
 
 	recSlices, err := sliceMultiLineJSONValues(data, cfg.strict)
@@ -438,7 +1614,7 @@ func cutNewlineShards(data []byte, targetChunk int) [][]byte {
 	if len(data) <= targetChunk {
 		return [][]byte{data}
 	}
-	var shards [][]byte
+	shards := make([][]byte, 0, len(data)/targetChunk+2)
 	off := 0
 	for off < len(data) {
 		if len(data)-off <= targetChunk {
@@ -511,7 +1687,6 @@ func sliceMultiLineJSONValues(data []byte, strict bool) ([][]byte, error) {
 			if strict {
 				return nil, fmt.Errorf("%w: invalid JSON value at byte %d", ErrSyntax, pos)
 			}
-			// O(N) guard: if an unclosed '{', '[', or '"' scanned all the way to EOF, do NOT rescan from next line!
 			if end >= len(data) && (data[pos] == '{' || data[pos] == '[' || data[pos] == '"') {
 				break
 			}
@@ -529,16 +1704,18 @@ func sliceMultiLineJSONValues(data []byte, strict bool) ([][]byte, error) {
 	return recs, nil
 }
 
-// execMultiLineJSONStream streams multi-line pretty-printed JSON objects or top-level `[...]` elements
-// from r in bounded chunks without reading the whole stream into memory!
 func (q *Query) execMultiLineJSONStream(first []byte, initBytes int64, r io.Reader, w io.Writer, cfg *execConfig) error {
+	return q.execMultiLineJSONStreamInto(first, initBytes, r, w, cfg, nil)
+}
+
+func (q *Query) execMultiLineJSONStreamInto(first []byte, initBytes int64, r io.Reader, w io.Writer, cfg *execConfig, extAgg *workerAgg) error {
 	carry := make([]byte, len(first))
 	copy(carry, first)
 	totalBytes := initBytes
 	eof := false
 
 	pos0 := skipWS(carry, 0)
-	topLevelIterMode := q.elemSubQuery != nil
+	topLevelIterMode := q.elemSubQuery != nil && extAgg == nil
 	inTopArray := false
 	targetQ := q
 	if topLevelIterMode && pos0 < len(carry) && carry[pos0] == '[' {
@@ -548,19 +1725,16 @@ func (q *Query) execMultiLineJSONStream(first []byte, initBytes int64, r io.Read
 	}
 
 	redIdx := targetQ.firstReducerIdx()
-	var wa *workerAgg
+	wa := extAgg
 	var memUsed atomic.Int64
-	if redIdx >= 0 {
+	if wa == nil && redIdx >= 0 {
 		wa = newWorkerAgg(&targetQ.stages[redIdx], 0, cfg.maxMemory)
 		wa.sharedMem = &memUsed
 	}
 
-	bufPtr := outBufPool.Get().(*[]byte)
-	out := (*bufPtr)[:0]
-	defer func() {
-		*bufPtr = out[:0]
-		outBufPool.Put(bufPtr)
-	}()
+	bufPtr, out := getOutBuf(cfg.maxMemory)
+	defer func() { putOutBuf(bufPtr, out) }()
+	flushLim := outFlushThreshold(cfg.maxMemory)
 
 	var ec evalCtx
 	var totalRead, totalEmitted int64
@@ -578,7 +1752,7 @@ func (q *Query) execMultiLineJSONStream(first []byte, initBytes int64, r io.Read
 		if err := cfg.ctx.Err(); err != nil {
 			return err
 		}
-		if wa != nil && targetQ.stages[redIdx].kind == stageLimit && len(wa.collected) >= targetQ.stages[redIdx].limitN {
+		if wa != nil && targetQ.stages[redIdx].kind == stageLimit && wa.collectedCount() >= targetQ.stages[redIdx].limitN {
 			break
 		}
 
@@ -608,7 +1782,6 @@ func (q *Query) execMultiLineJSONStream(first []byte, initBytes int64, r io.Read
 				madeProgress = true
 				continue
 			}
-			// Wait for more bytes when a scalar literal (`true`, `false`, `null`, number) hits the end of carry before EOF!
 			if !eof && carry[p] != '{' && carry[p] != '[' && carry[p] != '"' {
 				if bytes.IndexAny(carry[p:], " \t\r\n,]}[{") < 0 {
 					break
@@ -654,12 +1827,15 @@ func (q *Query) execMultiLineJSONStream(first []byte, initBytes int64, r io.Read
 					return err
 				}
 			}
+			if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+				return ErrLimitExceeded
+			}
 			p = endV
 			madeProgress = true
-			if wa != nil && targetQ.stages[redIdx].kind == stageLimit && len(wa.collected) >= targetQ.stages[redIdx].limitN {
+			if wa != nil && targetQ.stages[redIdx].kind == stageLimit && wa.collectedCount() >= targetQ.stages[redIdx].limitN {
 				break
 			}
-			if len(out) >= 256<<10 {
+			if len(out) >= flushLim {
 				if _, werr := w.Write(out); werr != nil {
 					return werr
 				}
@@ -686,7 +1862,6 @@ func (q *Query) execMultiLineJSONStream(first []byte, initBytes int64, r io.Read
 		}
 		totalBytes += int64(nr)
 		if nr > 0 {
-			// Only enforce maxMemory on carry when carry is holding an unsplit multi-chunk record (>0 bytes before read):
 			if cfg.maxMemory > 0 && len(carry) > 0 && int64(len(carry)+nr) > cfg.maxMemory {
 				return ErrLimitExceeded
 			}
@@ -700,6 +1875,9 @@ func (q *Query) execMultiLineJSONStream(first []byte, initBytes int64, r io.Read
 	if cfg.stats != nil {
 		cfg.stats.BytesRead = totalBytes
 		cfg.stats.RecordsRead += totalRead
+	}
+	if extAgg != nil {
+		return nil
 	}
 	if wa != nil {
 		return targetQ.finishReducer(redIdx, []*workerAgg{wa}, w, cfg)
@@ -735,7 +1913,6 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 	redIdx := q.firstReducerIdx()
 
 	if redIdx >= 0 {
-		// For stageLimit, sequential prefix scan up to limitN avoids processing unneeded batches!
 		if q.stages[redIdx].kind == stageLimit {
 			wa := newWorkerAgg(&q.stages[redIdx], 0, cfg.maxMemory)
 			var memUsed atomic.Int64
@@ -746,7 +1923,7 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 				if err := cfg.ctx.Err(); err != nil {
 					return err
 				}
-				if len(wa.collected) >= q.stages[redIdx].limitN {
+				if wa.collectedCount() >= q.stages[redIdx].limitN {
 					break
 				}
 				if cfg.maxMemory > 0 && int64(len(raw)) > cfg.maxMemory {
@@ -765,20 +1942,22 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 			return q.finishReducer(redIdx, []*workerAgg{wa}, w, cfg)
 		}
 
-		aggs := make([]*workerAgg, numBatches)
+		// O(workers) workerAggs instead of O(numBatches)!
+		aggs := make([]*workerAgg, workers)
 		var memUsed atomic.Int64
-		for b := range numBatches {
-			aggs[b] = newWorkerAgg(&q.stages[redIdx], b, cfg.maxMemory)
-			aggs[b].sharedMem = &memUsed
+		for i := range workers {
+			aggs[i] = newWorkerAgg(&q.stages[redIdx], i, cfg.maxMemory)
+			aggs[i].sharedMem = &memUsed
 		}
 		var nextBatch atomic.Int64
 		var firstErr atomic.Pointer[errBox]
 		var totalRead atomic.Int64
 		var wg sync.WaitGroup
-		for range workers {
+		for wIdx := range workers {
 			wg.Add(1)
-			go func() {
+			go func(workerID int) {
 				defer wg.Done()
+				wa := aggs[workerID]
 				_ = runFaultSafe(cfg.faultSafe, func() error {
 					var ec evalCtx
 					for {
@@ -793,7 +1972,7 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 						if bIdx >= numBatches {
 							return nil
 						}
-						wa := aggs[bIdx]
+						wa.beginShard(int64(bIdx))
 						start := bIdx * batchSize
 						end := min(len(recs), start+batchSize)
 						var readCnt int64
@@ -813,7 +1992,7 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 						totalRead.Add(readCnt)
 					}
 				})
-			}()
+			}(wIdx)
 		}
 		wg.Wait()
 		if eb := firstErr.Load(); eb != nil {
@@ -829,12 +2008,9 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 	}
 
 	var ec evalCtx
-	bufPtr := outBufPool.Get().(*[]byte)
-	out := (*bufPtr)[:0]
-	defer func() {
-		*bufPtr = out[:0]
-		outBufPool.Put(bufPtr)
-	}()
+	bufPtr, out := getOutBuf(cfg.maxMemory)
+	defer func() { putOutBuf(bufPtr, out) }()
+	flushLim := outFlushThreshold(cfg.maxMemory)
 
 	var totalRead, totalEmitted int64
 	for _, raw := range recs {
@@ -850,7 +2026,10 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 				return err
 			}
 		}
-		if len(out) >= 256<<10 {
+		if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+			return ErrLimitExceeded
+		}
+		if len(out) >= flushLim {
 			if _, err := w.Write(out); err != nil {
 				return err
 			}
@@ -873,33 +2052,80 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 }
 
 type chunkResult struct {
-	idx     int
-	bufPtr  *[]byte
-	read    int64
-	emitted int64
-	err     error
+	idx      int64
+	bufPtr   *[]byte
+	read     int64
+	emitted  int64
+	startOff int64
+	endOff   int64
+	err      error
 }
 
-func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) error {
+func (q *Query) finishMultiLineTailBytes(tail []byte, w io.Writer, cfg *execConfig, prevRead, prevEmitted int64) error {
+	if cfg.stats != nil {
+		cfg.stats.RecordsRead += prevRead
+		cfg.stats.RecordsEmitted += prevEmitted
+	}
+	if len(tail) == 0 {
+		return nil
+	}
+	recs, err := sliceMultiLineJSONValues(tail, cfg.strict)
+	if err != nil {
+		return err
+	}
+	tailCfg := *cfg
+	var tailStats Stats
+	if cfg.stats != nil {
+		tailCfg.stats = &tailStats
+	}
+	if err := q.execRecordSlices(recs, w, &tailCfg); err != nil {
+		return err
+	}
+	if cfg.stats != nil {
+		cfg.stats.RecordsRead += tailStats.RecordsRead
+		cfg.stats.RecordsEmitted += tailStats.RecordsEmitted
+	}
+	return nil
+}
+
+func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cfg *execConfig) error {
+	shardOffs := make([]int, len(shards))
+	curOff := 0
+	for i, sh := range shards {
+		shardOffs[i] = curOff
+		curOff += len(sh)
+	}
+	restartAllMultiLine := func() error {
+		recs, err := sliceMultiLineJSONValues(fullData, cfg.strict)
+		if err != nil {
+			return err
+		}
+		return q.execRecordSlices(recs, w, cfg)
+	}
+
 	redIdx := q.firstReducerIdx()
 
-	// stageLimit fast sequential prefix evaluation (never wastes CPU scanning tail shards or truncates multi-line strings!):
 	if redIdx >= 0 && q.stages[redIdx].kind == stageLimit {
 		wa := newWorkerAgg(&q.stages[redIdx], 0, cfg.maxMemory)
 		var memUsed atomic.Int64
 		wa.sharedMem = &memUsed
 		var ec evalCtx
 		var totalRead int64
-		for _, sh := range shards {
+		for sIdx, sh := range shards {
 			if err := cfg.ctx.Err(); err != nil {
 				return err
 			}
-			if len(wa.collected) >= q.stages[redIdx].limitN {
+			if wa.collectedCount() >= q.stages[redIdx].limitN {
 				break
 			}
-			rd, _, err := q.processJSONLShard(sh, redIdx, &ec, cfg, nil, wa)
+			wa.beginShard(int64(sIdx))
+			rd, _, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
 			totalRead += rd
 			if err != nil {
+				var mlErr *multiLineJSONError
+				if errors.As(err, &mlErr) {
+					return restartAllMultiLine()
+				}
 				return err
 			}
 		}
@@ -916,12 +2142,17 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 			wa.sharedMem = &memUsed
 			var ec evalCtx
 			var totalRead int64
-			for _, sh := range shards {
+			for sIdx, sh := range shards {
 				if err := cfg.ctx.Err(); err != nil {
 					return err
 				}
-				rd, _, err := q.processJSONLShard(sh, redIdx, &ec, cfg, nil, wa)
+				wa.beginShard(int64(sIdx))
+				rd, _, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
 				if err != nil {
+					var mlErr *multiLineJSONError
+					if errors.As(err, &mlErr) {
+						return restartAllMultiLine()
+					}
 					return err
 				}
 				totalRead += rd
@@ -932,19 +2163,30 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 			return q.finishReducer(redIdx, []*workerAgg{wa}, w, cfg)
 		}
 
-		bufPtr := outBufPool.Get().(*[]byte)
-		out := (*bufPtr)[:0]
-		defer func() {
-			*bufPtr = out[:0]
-			outBufPool.Put(bufPtr)
-		}()
+		bufPtr, out := getOutBuf(cfg.maxMemory)
+		defer func() { putOutBuf(bufPtr, out) }()
 		var ec evalCtx
 		var totalRead, totalEmitted int64
-		for _, sh := range shards {
+		for sIdx, sh := range shards {
 			if err := cfg.ctx.Err(); err != nil {
 				return err
 			}
-			rd, em, err := q.processJSONLShard(sh, len(q.stages), &ec, cfg, &out, nil)
+			rd, em, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, len(q.stages), &ec, cfg, &out, nil)
+			if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+				return ErrLimitExceeded
+			}
+			var mlErr *multiLineJSONError
+			if errors.As(err, &mlErr) {
+				totalRead += rd
+				totalEmitted += em
+				if len(out) > 0 {
+					if _, werr := w.Write(out); werr != nil {
+						return werr
+					}
+					out = out[:0]
+				}
+				return q.finishMultiLineTailBytes(fullData[shardOffs[sIdx]+mlErr.relOff:], w, cfg, totalRead, totalEmitted)
+			}
 			if err != nil {
 				return err
 			}
@@ -969,11 +2211,11 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 
 	workers := min(cfg.workers, len(shards))
 
-	// Parallel lock-free Reducer / GroupBy / SortBy / Reverse path (1 workerAgg per shard for deterministic ordering!):
+	// Parallel lock-free Reducer / GroupBy / SortBy / Reverse path using O(workers) workerAggs!
 	if redIdx >= 0 {
-		aggs := make([]*workerAgg, len(shards))
+		aggs := make([]*workerAgg, workers)
 		var memUsed atomic.Int64
-		for i := range shards {
+		for i := range workers {
 			aggs[i] = newWorkerAgg(&q.stages[redIdx], i, cfg.maxMemory)
 			aggs[i].sharedMem = &memUsed
 		}
@@ -981,10 +2223,11 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 		var firstErr atomic.Pointer[errBox]
 		var totalRead atomic.Int64
 		var wg sync.WaitGroup
-		for range workers {
+		for wIdx := range workers {
 			wg.Add(1)
-			go func() {
+			go func(workerID int) {
 				defer wg.Done()
+				wa := aggs[workerID]
 				if ferr := runFaultSafe(cfg.faultSafe, func() error {
 					var ec evalCtx
 					for {
@@ -999,7 +2242,8 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 						if sIdx >= len(shards) {
 							return nil
 						}
-						rd, _, err := q.processJSONLShard(shards[sIdx], redIdx, &ec, cfg, nil, aggs[sIdx])
+						wa.beginShard(int64(sIdx))
+						rd, _, err := q.processJSONLShard(shards[sIdx], fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
 						if err != nil {
 							firstErr.CompareAndSwap(nil, &errBox{err: err})
 							return nil
@@ -1009,10 +2253,14 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 				}); ferr != nil {
 					firstErr.CompareAndSwap(nil, &errBox{err: ferr})
 				}
-			}()
+			}(wIdx)
 		}
 		wg.Wait()
 		if eb := firstErr.Load(); eb != nil {
+			var mlErr *multiLineJSONError
+			if errors.As(eb.err, &mlErr) {
+				return restartAllMultiLine()
+			}
 			return eb.err
 		}
 		if err := cfg.ctx.Err(); err != nil {
@@ -1024,10 +2272,9 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 		return q.finishReducer(redIdx, aggs, w, cfg)
 	}
 
-	// Parallel ordered streaming path:
 	window := workers * 2
 	if cfg.maxMemory > 0 {
-		maxWin := int(max(int64(1), min(int64(window), cfg.maxMemory/(256<<10))))
+		maxWin := int(max(int64(1), min(int64(window), cfg.maxMemory/int64(outBufPoolCap))))
 		window = maxWin
 		workers = min(workers, window)
 	}
@@ -1054,20 +2301,21 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 					<-sem
 					return
 				}
-				bp := outBufPool.Get().(*[]byte)
-				buf := (*bp)[:0]
+				bp, buf := getOutBuf(cfg.maxMemory)
 				var rd, em int64
 				err := runFaultSafe(cfg.faultSafe, func() error {
 					var e error
-					rd, em, e = q.processJSONLShard(shards[sIdx], len(q.stages), &ec, cfg, &buf, nil)
+					rd, em, e = q.processJSONLShard(shards[sIdx], fullData[shardOffs[sIdx]:], true, len(q.stages), &ec, cfg, &buf, nil)
 					return e
 				})
+				if cfg.maxMemory > 0 && int64(len(buf)) > cfg.maxMemory {
+					err = ErrLimitExceeded
+				}
 				*bp = buf
 				select {
-				case resCh <- chunkResult{idx: sIdx, bufPtr: bp, read: rd, emitted: em, err: err}:
+				case resCh <- chunkResult{idx: int64(sIdx), bufPtr: bp, read: rd, emitted: em, err: err}:
 				case <-ctx.Done():
-					*bp = buf[:0]
-					outBufPool.Put(bp)
+					putOutBuf(bp, buf)
 					<-sem
 					return
 				}
@@ -1080,13 +2328,21 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 		close(resCh)
 	}()
 
-	pending := make(map[int]chunkResult, window)
-	expect := 0
+	pending := make(map[int64]chunkResult, window)
+	expect := int64(0)
 	var totalRead, totalEmitted int64
 	var retErr error
+	fallbackChunk := int64(-1)
+	fallbackRelOff := 0
 
 	for r := range resCh {
-		if r.err != nil && retErr == nil {
+		var mlErr *multiLineJSONError
+		if errors.As(r.err, &mlErr) {
+			if fallbackChunk < 0 || r.idx < fallbackChunk {
+				fallbackChunk = r.idx
+				fallbackRelOff = mlErr.relOff
+			}
+		} else if r.err != nil && retErr == nil {
 			retErr = r.err
 			cancel()
 		}
@@ -1099,7 +2355,7 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 			delete(pending, expect)
 			expect++
 			out := *cur.bufPtr
-			if retErr == nil {
+			if retErr == nil && (fallbackChunk < 0 || cur.idx <= fallbackChunk) {
 				totalRead += cur.read
 				totalEmitted += cur.emitted
 				if len(out) > 0 {
@@ -1109,20 +2365,25 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 					}
 				}
 			}
-			*cur.bufPtr = out[:0]
-			outBufPool.Put(cur.bufPtr)
+			putOutBuf(cur.bufPtr, out)
 			<-sem
+			if fallbackChunk >= 0 && cur.idx == fallbackChunk {
+				cancel()
+				break
+			}
 		}
 	}
 	for _, rem := range pending {
-		*rem.bufPtr = (*rem.bufPtr)[:0]
-		outBufPool.Put(rem.bufPtr)
+		putOutBuf(rem.bufPtr, *rem.bufPtr)
 	}
-	if retErr == nil {
+	if retErr == nil && fallbackChunk < 0 {
 		retErr = cfg.ctx.Err()
 	}
 	if retErr != nil {
 		return retErr
+	}
+	if fallbackChunk >= 0 {
+		return q.finishMultiLineTailBytes(fullData[shardOffs[int(fallbackChunk)]+fallbackRelOff:], w, cfg, totalRead, totalEmitted)
 	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += totalRead
@@ -1131,14 +2392,15 @@ func (q *Query) execJSONShards(shards [][]byte, w io.Writer, cfg *execConfig) er
 	return nil
 }
 
-func (q *Query) processJSONLShard(shard []byte, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, emitCnt int64, err error) {
+func (q *Query) processJSONLShard(shard, fullFromShardStart []byte, fullAtEOF bool, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, emitCnt int64, err error) {
 	isLimit := wa != nil && wa.st.kind == stageLimit
 	off := 0
 	n := len(shard)
 	for off < n {
-		if isLimit && len(wa.collected) >= wa.st.limitN {
+		if isLimit && wa.collectedCount() >= wa.st.limitN {
 			return readCnt, emitCnt, nil
 		}
+		lineStart := off
 		nl := bytes.IndexByte(shard[off:], '\n')
 		var line []byte
 		if nl < 0 {
@@ -1159,17 +2421,22 @@ func (q *Query) processJSONLShard(shard []byte, stopStage int, ec *evalCtx, cfg 
 			return readCnt, emitCnt, ErrLimitExceeded
 		}
 
-		// Process one or more concatenated JSON values on the same line (e.g. `{"a":1}{"a":2}`)!
 		for pos < len(line) {
-			if isLimit && len(wa.collected) >= wa.st.limitN {
+			if isLimit && wa.collectedCount() >= wa.st.limitN {
 				return readCnt, emitCnt, nil
 			}
-			endRec, errRec := q.processLineJSONValueAt(line[pos:], stopStage, ec, cfg, out, &emitCnt, wa)
+			endRec, errRec := q.processLineJSONValueAt(line[pos:], true, stopStage, ec, cfg, out, &emitCnt, wa)
 			if errRec != nil {
-				if errRec == ErrLimitExceeded || cfg.strict {
+				if errRec == ErrLimitExceeded {
 					return readCnt, emitCnt, errRec
 				}
-				break // Non-strict mode skips malformed remainder of line
+				if cfg.format == FormatAuto && (line[pos] == '{' || line[pos] == '[') && probeMultiLineJSON(fullFromShardStart[lineStart+pos:], fullAtEOF) {
+					return readCnt, emitCnt, &multiLineJSONError{relOff: lineStart + pos}
+				}
+				if cfg.strict {
+					return readCnt, emitCnt, errRec
+				}
+				break
 			}
 			readCnt++
 			pos += endRec
@@ -1179,13 +2446,10 @@ func (q *Query) processJSONLShard(shard []byte, stopStage int, ec *evalCtx, cfg 
 	return readCnt, emitCnt, nil
 }
 
-// extractRootSlots scans all top-level key/value pairs of a JSON object starting at rec[0] == '{',
-// validating top-level syntax through closing '}', applying jq's last-duplicate-key-wins semantics,
-// skipping non-matching subtrees via 64-byte SIMD skipComposite, and returning the byte offset after '}'.
+// extractRootSlots scans top-level key/value pairs of a JSON object starting at rec[0] == '{'
+// using ec.rootSeenMask (zero O(K) clearing) and deferring composite validation until after hasLeadSel passes.
 func (q *Query) extractRootSlots(rec []byte, ec *evalCtx) (endPos int, aborted, ok bool) {
-	for i := range len(q.rootKeys) {
-		ec.rootSlots[i] = MissingValue()
-	}
+	ec.rootSeenMask = 0
 	if len(rec) == 0 || rec[0] != '{' {
 		return 0, false, false
 	}
@@ -1193,13 +2457,14 @@ func (q *Query) extractRootSlots(rec []byte, ec *evalCtx) (endPos int, aborted, 
 	if pos < len(rec) && rec[pos] == '}' {
 		ec.hasRootSlots = true
 		if q.hasLeadSel {
-			if !evalNode(q.stages[0].expr, Value{kind: KindObject, raw: rec[:pos+1]}, ec).Truthy() {
+			if !evalBool(q.stages[0].expr, Value{kind: KindObject, raw: rec[:pos+1]}, ec) {
 				return pos + 1, true, true
 			}
 		}
 		return pos + 1, false, true
 	}
 
+	var deferredCompMask uint64
 	for pos < len(rec) {
 		kInner, kEsc, nxt, okK := scanString(rec, pos)
 		if !okK {
@@ -1215,12 +2480,26 @@ func (q *Query) extractRootSlots(rec []byte, ec *evalCtx) (endPos int, aborted, 
 		var endV int
 		var okV bool
 		if slot >= 0 {
+			slotBit := uint64(1) << uint(slot)
 			var v Value
-			v, endV, okV = parseAt(rec, pos)
+			var isComp bool
+			v, isComp, endV, okV = parseAtLazyComposite(rec, pos)
 			if !okV {
 				return pos, false, false
 			}
-			ec.rootSlots[slot] = v // duplicate key overwrites (last wins, matching jq!)
+			if isComp {
+				if q.hasLeadSel && (q.filterSlot&slotBit) == 0 {
+					deferredCompMask |= slotBit
+				} else if !validCompositeZeroAlloc(v.raw) {
+					return pos, false, false
+				} else {
+					deferredCompMask &^= slotBit
+				}
+			} else {
+				deferredCompMask &^= slotBit
+			}
+			ec.rootSlots[slot] = v
+			ec.rootSeenMask |= slotBit
 		} else {
 			endV, okV = skipValueFast(rec, pos)
 			if !okV {
@@ -1236,8 +2515,15 @@ func (q *Query) extractRootSlots(rec []byte, ec *evalCtx) (endPos int, aborted, 
 			endObj := pos + 1
 			ec.hasRootSlots = true
 			if q.hasLeadSel {
-				if !evalNode(q.stages[0].expr, Value{kind: KindObject, raw: rec[:endObj]}, ec).Truthy() {
+				if !evalBool(q.stages[0].expr, Value{kind: KindObject, raw: rec[:endObj]}, ec) {
 					return endObj, true, true
+				}
+				for deferredCompMask != 0 {
+					s := bits.TrailingZeros64(deferredCompMask)
+					if !validCompositeZeroAlloc(ec.rootSlots[s].raw) {
+						return pos, false, false
+					}
+					deferredCompMask &^= uint64(1) << uint(s)
 				}
 			}
 			return endObj, false, true
@@ -1250,16 +2536,24 @@ func (q *Query) extractRootSlots(rec []byte, ec *evalCtx) (endPos int, aborted, 
 	return len(rec), false, false
 }
 
-func (q *Query) processLineJSONValueAt(buf []byte, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, emitCnt *int64, wa *workerAgg) (int, error) {
+func (q *Query) processLineJSONValueAt(buf []byte, checkLineTail bool, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, emitCnt *int64, wa *workerAgg) (int, error) {
 	ec.scratch = ec.scratch[:0]
 	ec.csvCols = nil
+	ec.csvSlotCols = nil
 	ec.csvHeaderIdx = nil
 	ec.hasRootSlots = false
 
-	if len(buf) > 0 && buf[0] == '{' && len(q.rootKeys) > 0 && !cfg.strict && !q.csvNeedsRoot {
+	if len(buf) > 0 && buf[0] == '{' && len(q.rootKeys) > 0 && !cfg.strict {
 		endObj, aborted, ok := q.extractRootSlots(buf, ec)
 		if !ok {
 			return 0, fmt.Errorf("%w: malformed JSON object", ErrSyntax)
+		}
+		if checkLineTail {
+			if nextPos := skipHorizontalWS(buf, endObj); nextPos < len(buf) && !lineRemainderValidJSONValues(buf[nextPos:], false) {
+				return 0, fmt.Errorf("%w: invalid trailing bytes on JSONL line", ErrSyntax)
+			}
+		} else if skipWS(buf, endObj) != len(buf) {
+			return 0, fmt.Errorf("%w: trailing characters after JSON value", ErrSyntax)
 		}
 		if aborted {
 			return endObj, nil
@@ -1284,6 +2578,13 @@ func (q *Query) processLineJSONValueAt(buf []byte, stopStage int, ec *evalCtx, c
 			return 0, fmt.Errorf("%w: invalid JSON string escape or control character", ErrSyntax)
 		}
 	}
+	if checkLineTail {
+		if nextPos := skipHorizontalWS(buf, endV); nextPos < len(buf) && !lineRemainderValidJSONValues(buf[nextPos:], cfg.strict) {
+			return 0, fmt.Errorf("%w: invalid trailing bytes on JSONL line", ErrSyntax)
+		}
+	} else if skipWS(buf, endV) != len(buf) {
+		return 0, fmt.Errorf("%w: trailing characters after JSON value", ErrSyntax)
+	}
 	if val.kind == KindObject && len(q.rootKeys) > 0 {
 		_, aborted, okSlots := q.extractRootSlots(val.raw, ec)
 		if !okSlots {
@@ -1302,17 +2603,35 @@ func (q *Query) processLineJSONValueAt(buf []byte, stopStage int, ec *evalCtx, c
 }
 
 func (q *Query) processOneJSONRecord(rec []byte, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, emitCnt *int64, wa *workerAgg) error {
-	endV, err := q.processLineJSONValueAt(rec, stopStage, ec, cfg, out, emitCnt, wa)
-	if err != nil {
-		return err
-	}
-	if skipWS(rec, endV) != len(rec) {
-		return fmt.Errorf("%w: trailing characters after JSON value", ErrSyntax)
-	}
-	return nil
+	_, err := q.processLineJSONValueAt(rec, false, stopStage, ec, cfg, out, emitCnt, wa)
+	return err
 }
 
 // --- SIMD CSV / TSV Tabular Engine ---
+
+func (q *Query) bindCSVColumns(headerMap map[string]int) (slotCols [64]int32, maxCol int) {
+	for i := range len(q.rootKeys) {
+		if headerMap != nil {
+			if idx, ok := headerMap[q.rootKeys[i]]; ok {
+				slotCols[i] = int32(idx)
+			} else {
+				slotCols[i] = -1
+			}
+		} else {
+			slotCols[i] = -1
+		}
+	}
+	if q.csvNeedsRoot || q.hasUnboundRootKey {
+		return slotCols, math.MaxInt
+	}
+	maxCol = q.maxDollarCol
+	for i := range len(q.rootKeys) {
+		if int(slotCols[i]) > maxCol {
+			maxCol = int(slotCols[i])
+		}
+	}
+	return slotCols, maxCol
+}
 
 func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.Writer, cfg *execConfig) error {
 	if len(data) == 0 {
@@ -1351,7 +2670,12 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 		return nil
 	}
 
-	shards := cutTabularShardsSIMD(body, delim, rfcQuotes, defaultChunkSize)
+	slotCols, maxCol := q.bindCSVColumns(headerMap)
+	target := adaptiveShardTarget(len(body), cfg.workers, defaultChunkSize)
+	if cfg.maxMemory > 0 {
+		target = min(target, int(max(int64(4096), cfg.maxMemory/4)))
+	}
+	shards := cutTabularShardsSIMD(body, delim, rfcQuotes, target)
 	redIdx := q.firstReducerIdx()
 
 	if redIdx >= 0 && q.stages[redIdx].kind == stageLimit {
@@ -1361,14 +2685,15 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 		var ec evalCtx
 		var colBuf []Value
 		var totalRead int64
-		for _, sh := range shards {
+		for sIdx, sh := range shards {
 			if err := cfg.ctx.Err(); err != nil {
 				return err
 			}
-			if len(wa.collected) >= q.stages[redIdx].limitN {
+			if wa.collectedCount() >= q.stages[redIdx].limitN {
 				break
 			}
-			rd, _, err := q.processTabularShard(sh, delim, rfcQuotes, headerMap, headerNames, redIdx, &ec, &colBuf, cfg, nil, wa)
+			wa.beginShard(int64(sIdx))
+			rd, _, err := q.processTabularShard(sh, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, wa)
 			totalRead += rd
 			if err != nil {
 				return err
@@ -1383,9 +2708,9 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 	workers := min(cfg.workers, len(shards))
 
 	if redIdx >= 0 {
-		aggs := make([]*workerAgg, len(shards))
+		aggs := make([]*workerAgg, workers)
 		var memUsed atomic.Int64
-		for i := range shards {
+		for i := range workers {
 			aggs[i] = newWorkerAgg(&q.stages[redIdx], i, cfg.maxMemory)
 			aggs[i].sharedMem = &memUsed
 		}
@@ -1393,32 +2718,38 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 		var firstErr atomic.Pointer[errBox]
 		var totalRead atomic.Int64
 		var wg sync.WaitGroup
-		for range workers {
+		for wIdx := range workers {
 			wg.Add(1)
-			go func() {
+			go func(workerID int) {
 				defer wg.Done()
-				var ec evalCtx
-				var colBuf []Value
-				for {
-					if firstErr.Load() != nil {
-						return
+				wa := aggs[workerID]
+				if ferr := runFaultSafe(cfg.faultSafe, func() error {
+					var ec evalCtx
+					var colBuf []Value
+					for {
+						if firstErr.Load() != nil {
+							return nil
+						}
+						if err := cfg.ctx.Err(); err != nil {
+							firstErr.CompareAndSwap(nil, &errBox{err: err})
+							return nil
+						}
+						sIdx := int(nextShard.Add(1) - 1)
+						if sIdx >= len(shards) {
+							return nil
+						}
+						wa.beginShard(int64(sIdx))
+						rd, _, err := q.processTabularShard(shards[sIdx], delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, wa)
+						if err != nil {
+							firstErr.CompareAndSwap(nil, &errBox{err: err})
+							return nil
+						}
+						totalRead.Add(rd)
 					}
-					if err := cfg.ctx.Err(); err != nil {
-						firstErr.CompareAndSwap(nil, &errBox{err: err})
-						return
-					}
-					sIdx := int(nextShard.Add(1) - 1)
-					if sIdx >= len(shards) {
-						return
-					}
-					rd, _, err := q.processTabularShard(shards[sIdx], delim, rfcQuotes, headerMap, headerNames, redIdx, &ec, &colBuf, cfg, nil, aggs[sIdx])
-					if err != nil {
-						firstErr.CompareAndSwap(nil, &errBox{err: err})
-						return
-					}
-					totalRead.Add(rd)
+				}); ferr != nil {
+					firstErr.CompareAndSwap(nil, &errBox{err: ferr})
 				}
-			}()
+			}(wIdx)
 		}
 		wg.Wait()
 		if eb := firstErr.Load(); eb != nil {
@@ -1434,12 +2765,8 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 	}
 
 	if workers == 1 {
-		bufPtr := outBufPool.Get().(*[]byte)
-		out := (*bufPtr)[:0]
-		defer func() {
-			*bufPtr = out[:0]
-			outBufPool.Put(bufPtr)
-		}()
+		bufPtr, out := getOutBuf(cfg.maxMemory)
+		defer func() { putOutBuf(bufPtr, out) }()
 		var ec evalCtx
 		var colBuf []Value
 		var totalRead, totalEmitted int64
@@ -1447,9 +2774,12 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 			if err := cfg.ctx.Err(); err != nil {
 				return err
 			}
-			rd, em, err := q.processTabularShard(sh, delim, rfcQuotes, headerMap, headerNames, len(q.stages), &ec, &colBuf, cfg, &out, nil)
+			rd, em, err := q.processTabularShard(sh, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, len(q.stages), &ec, &colBuf, cfg, &out, nil)
 			if err != nil {
 				return err
+			}
+			if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+				return ErrLimitExceeded
 			}
 			totalRead += rd
 			totalEmitted += em
@@ -1472,7 +2802,7 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 
 	window := workers * 2
 	if cfg.maxMemory > 0 {
-		maxWin := int(max(int64(1), min(int64(window), cfg.maxMemory/(256<<10))))
+		maxWin := int(max(int64(1), min(int64(window), cfg.maxMemory/int64(outBufPoolCap))))
 		window = maxWin
 		workers = min(workers, window)
 	}
@@ -1500,20 +2830,21 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 					<-sem
 					return
 				}
-				bp := outBufPool.Get().(*[]byte)
-				buf := (*bp)[:0]
+				bp, buf := getOutBuf(cfg.maxMemory)
 				var rd, em int64
 				err := runFaultSafe(cfg.faultSafe, func() error {
 					var e error
-					rd, em, e = q.processTabularShard(shards[sIdx], delim, rfcQuotes, headerMap, headerNames, len(q.stages), &ec, &colBuf, cfg, &buf, nil)
+					rd, em, e = q.processTabularShard(shards[sIdx], delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, len(q.stages), &ec, &colBuf, cfg, &buf, nil)
 					return e
 				})
+				if cfg.maxMemory > 0 && int64(len(buf)) > cfg.maxMemory && err == nil {
+					err = ErrLimitExceeded
+				}
 				*bp = buf
 				select {
-				case resCh <- chunkResult{idx: sIdx, bufPtr: bp, read: rd, emitted: em, err: err}:
+				case resCh <- chunkResult{idx: int64(sIdx), bufPtr: bp, read: rd, emitted: em, err: err}:
 				case <-ctx.Done():
-					*bp = buf[:0]
-					outBufPool.Put(bp)
+					putOutBuf(bp, buf)
 					<-sem
 					return
 				}
@@ -1525,8 +2856,8 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 		close(resCh)
 	}()
 
-	pending := make(map[int]chunkResult, window)
-	expect := 0
+	pending := make(map[int64]chunkResult, window)
+	expect := int64(0)
 	var totalRead, totalEmitted int64
 	var retErr error
 	for r := range resCh {
@@ -1553,14 +2884,12 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 					}
 				}
 			}
-			*cur.bufPtr = out[:0]
-			outBufPool.Put(cur.bufPtr)
+			putOutBuf(cur.bufPtr, out)
 			<-sem
 		}
 	}
 	for _, rem := range pending {
-		*rem.bufPtr = (*rem.bufPtr)[:0]
-		outBufPool.Put(rem.bufPtr)
+		putOutBuf(rem.bufPtr, *rem.bufPtr)
 	}
 	if retErr == nil {
 		retErr = cfg.ctx.Err()
@@ -1588,8 +2917,8 @@ func splitFirstTabularRow(data []byte, delim byte, rfcQuotes bool) (row, rest []
 	n := len(data)
 	for i+64 <= n {
 		blk := data[i : i+64]
-		m := simd.ClassifyBlock64((*[64]byte)(blk), delim)
-		_, _, nls := simd.ResolveCSVBlockBytes(blk, m, delim, &st)
+		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
+		_, _, nls := simd.ResolveCSVMasks(blk, cm, delim, &st)
 		if nls != 0 {
 			pos := i + bits.TrailingZeros64(nls)
 			return bytes.TrimRight(data[:pos], "\r"), data[pos+1:]
@@ -1598,8 +2927,8 @@ func splitFirstTabularRow(data []byte, delim byte, rfcQuotes bool) (row, rest []
 	}
 	if i < n {
 		tail := data[i:]
-		m := simd.ClassifyTail(tail, delim)
-		_, _, nls := simd.ResolveCSVBlockBytes(tail, m, delim, &st)
+		cm := simd.ClassifyCSVTail(tail, delim)
+		_, _, nls := simd.ResolveCSVMasks(tail, cm, delim, &st)
 		if nls != 0 {
 			pos := i + bits.TrailingZeros64(nls)
 			return bytes.TrimRight(data[:pos], "\r"), data[pos+1:]
@@ -1608,6 +2937,8 @@ func splitFirstTabularRow(data []byte, delim byte, rfcQuotes bool) (row, rest []
 	return bytes.TrimRight(data, "\r"), nil
 }
 
+// cutTabularShardsSIMD partitions CSV/TSV bytes into ~targetChunk shards at unquoted record boundaries,
+// leaping across quote-free spans at memory bandwidth via bytes.IndexByte(data[i:], '"').
 func cutTabularShardsSIMD(data []byte, delim byte, rfcQuotes bool, targetChunk int) [][]byte {
 	if len(data) <= targetChunk {
 		return [][]byte{data}
@@ -1615,20 +2946,74 @@ func cutTabularShardsSIMD(data []byte, delim byte, rfcQuotes bool, targetChunk i
 	if !rfcQuotes {
 		return cutNewlineShards(data, targetChunk)
 	}
-	var shards [][]byte
+	shards := make([][]byte, 0, len(data)/targetChunk+2)
 	var st simd.ScanState
 	start := 0
 	i := 0
 	n := len(data)
-	for i+64 <= n {
+
+	for i < n {
+		if n-start <= targetChunk {
+			break
+		}
+		// Quote-free leap when outside quotes: skip directly across unquoted spans!
+		if st.PrevInString == 0 {
+			qRel := bytes.IndexByte(data[i:], '"')
+			if qRel < 0 {
+				// Zero quotes remain in data[i:]: every '\n' from here to EOF is unquoted!
+				for n-start > targetChunk {
+					seek := max(i, start+targetChunk)
+					if seek >= n {
+						break
+					}
+					nl := bytes.IndexByte(data[seek:], '\n')
+					if nl < 0 {
+						break
+					}
+					cutEnd := seek + nl + 1
+					shards = append(shards, data[start:cutEnd])
+					start = cutEnd
+					i = cutEnd
+				}
+				break
+			}
+			qPos := i + qRel
+			// Cut any full targetChunk shards sitting strictly inside the quote-free prefix [i, qPos):
+			cutAny := false
+			for start+targetChunk < qPos {
+				seek := max(i, start+targetChunk)
+				nl := bytes.IndexByte(data[seek:qPos], '\n')
+				if nl < 0 {
+					break
+				}
+				cutEnd := seek + nl + 1
+				shards = append(shards, data[start:cutEnd])
+				start = cutEnd
+				i = cutEnd
+				st = simd.ScanState{}
+				cutAny = true
+			}
+			if cutAny {
+				continue
+			}
+			// Advance i right up to qPos, reconstructing exact cell-start state from the last non-'\r' byte before '"':
+			if qPos > i {
+				st = advanceScanStateQuoteFree(data, i, qPos, delim, st)
+				i = qPos
+			}
+		}
+
+		if i+64 > n {
+			break
+		}
 		blk := data[i : i+64]
-		m := simd.ClassifyBlock64((*[64]byte)(blk), delim)
-		_, _, nls := simd.ResolveCSVBlockBytes(blk, m, delim, &st)
+		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
+		_, _, nls := simd.ResolveCSVMasks(blk, cm, delim, &st)
 		if nls != 0 && (i+64-start) >= targetChunk {
 			pos := i + bits.TrailingZeros64(nls)
 			shards = append(shards, data[start:pos+1])
 			start = pos + 1
-			st = simd.ScanState{} // fresh record boundary starts at cell 0 outside quotes
+			st = simd.ScanState{}
 			i = pos + 1
 			continue
 		}
@@ -1638,6 +3023,21 @@ func cutTabularShardsSIMD(data []byte, delim byte, rfcQuotes bool, targetChunk i
 		shards = append(shards, data[start:])
 	}
 	return shards
+}
+
+func advanceScanStateQuoteFree(data []byte, from, to int, delim byte, prev simd.ScanState) simd.ScanState {
+	// data[from:to] contains zero '"' bytes and to > from, so PrevInString=0 and pendingQuote=false.
+	var next simd.ScanState
+	next.NotCellStart = prev.NotCellStart
+	for k := to - 1; k >= from; k-- {
+		c := data[k]
+		if c == '\r' {
+			continue
+		}
+		next.NotCellStart = !(c == delim || c == '\n')
+		break
+	}
+	return next
 }
 
 func parseTabularCells(row []byte, delim byte, rfcQuotes bool, dst []Value) []Value {
@@ -1660,8 +3060,8 @@ func parseTabularCells(row []byte, delim byte, rfcQuotes bool, dst []Value) []Va
 	i := 0
 	for i+64 <= n {
 		blk := row[i : i+64]
-		m := simd.ClassifyBlock64((*[64]byte)(blk), delim)
-		_, delims, _ := simd.ResolveCSVBlockBytes(blk, m, delim, &st)
+		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
+		_, delims, _ := simd.ResolveCSVMasks(blk, cm, delim, &st)
 		for delims != 0 {
 			bit := bits.TrailingZeros64(delims)
 			dPos := i + bit
@@ -1673,8 +3073,8 @@ func parseTabularCells(row []byte, delim byte, rfcQuotes bool, dst []Value) []Va
 	}
 	if i < n {
 		tail := row[i:]
-		m := simd.ClassifyTail(tail, delim)
-		_, delims, _ := simd.ResolveCSVBlockBytes(tail, m, delim, &st)
+		cm := simd.ClassifyCSVTail(tail, delim)
+		_, delims, _ := simd.ResolveCSVMasks(tail, cm, delim, &st)
 		for delims != 0 {
 			bit := bits.TrailingZeros64(delims)
 			dPos := i + bit
@@ -1696,13 +3096,14 @@ func makeCSVCellValue(raw []byte) Value {
 	return Value{kind: KindString, raw: raw, isCSV: true}
 }
 
-func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, headerMap map[string]int, headerNames []string, stopStage int, ec *evalCtx, colBuf *[]Value, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, emitCnt int64, err error) {
+func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, headerMap map[string]int, headerNames []string, slotCols *[64]int32, maxCol, stopStage int, ec *evalCtx, colBuf *[]Value, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, emitCnt int64, err error) {
 	isLimit := wa != nil && wa.st.kind == stageLimit
+	cols := (*colBuf)[:0]
+
 	if !rfcQuotes || bytes.IndexByte(shard, '"') < 0 {
-		cols := (*colBuf)[:0]
 		off := 0
 		for off < len(shard) {
-			if isLimit && len(wa.collected) >= wa.st.limitN {
+			if isLimit && wa.collectedCount() >= wa.st.limitN {
 				*colBuf = cols
 				return readCnt, emitCnt, nil
 			}
@@ -1727,15 +3128,24 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 			}
 			readCnt++
 			cols = cols[:0]
-			start := 0
-			for i := 0; i < len(row); i++ {
-				if row[i] == delim {
-					cols = append(cols, Value{kind: KindString, raw: row[start:i], isCSV: true})
-					start = i + 1
+			if maxCol >= 0 {
+				start := 0
+				earlyDone := false
+				for i := 0; i < len(row); i++ {
+					if row[i] == delim {
+						cols = append(cols, Value{kind: KindString, raw: row[start:i], isCSV: true})
+						start = i + 1
+						if len(cols) > maxCol {
+							earlyDone = true
+							break
+						}
+					}
+				}
+				if !earlyDone {
+					cols = append(cols, Value{kind: KindString, raw: row[start:], isCSV: true})
 				}
 			}
-			cols = append(cols, Value{kind: KindString, raw: row[start:], isCSV: true})
-			if err := q.evalOneTabularRow(cols, headerMap, headerNames, stopStage, ec, cfg, out, &emitCnt, wa); err != nil {
+			if err := q.evalOneTabularRow(cols, headerMap, headerNames, slotCols, stopStage, ec, cfg, out, &emitCnt, wa); err != nil {
 				*colBuf = cols
 				return readCnt, emitCnt, err
 			}
@@ -1744,77 +3154,131 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 		return readCnt, emitCnt, nil
 	}
 
+	// Single-pass SIMD CSV cell & record scanner from combined (delims | nls) bitmasks!
 	var st simd.ScanState
 	rowStart := 0
+	cellStart := 0
 	i := 0
 	n := len(shard)
-	emitRow := func(row []byte) error {
-		if len(row) > 0 && row[len(row)-1] == '\r' {
-			row = row[:len(row)-1]
+
+	finishRow := func(nlPos int) error {
+		rowEnd := nlPos
+		if rowEnd > rowStart && shard[rowEnd-1] == '\r' {
+			rowEnd--
 		}
-		if len(row) == 0 {
+		if rowEnd == rowStart {
+			cols = cols[:0]
+			rowStart = nlPos + 1
+			cellStart = nlPos + 1
 			return nil
 		}
-		if cfg.maxMemory > 0 && int64(len(row)) > cfg.maxMemory {
+		if cfg.maxMemory > 0 && int64(rowEnd-rowStart) > cfg.maxMemory {
 			return ErrLimitExceeded
 		}
+		if maxCol >= 0 && len(cols) <= maxCol {
+			cols = append(cols, makeCSVCellValue(shard[cellStart:rowEnd]))
+		}
 		readCnt++
-		*colBuf = parseTabularCells(row, delim, true, (*colBuf)[:0])
-		return q.evalOneTabularRow(*colBuf, headerMap, headerNames, stopStage, ec, cfg, out, &emitCnt, wa)
+		rerr := q.evalOneTabularRow(cols, headerMap, headerNames, slotCols, stopStage, ec, cfg, out, &emitCnt, wa)
+		cols = cols[:0]
+		rowStart = nlPos + 1
+		cellStart = nlPos + 1
+		return rerr
 	}
 
 	for i+64 <= n {
-		if isLimit && len(wa.collected) >= wa.st.limitN {
+		if isLimit && wa.collectedCount() >= wa.st.limitN {
+			*colBuf = cols
 			return readCnt, emitCnt, nil
 		}
 		blk := shard[i : i+64]
-		m := simd.ClassifyBlock64((*[64]byte)(blk), delim)
-		_, _, nls := simd.ResolveCSVBlockBytes(blk, m, delim, &st)
-		for nls != 0 {
-			bit := bits.TrailingZeros64(nls)
-			nlPos := i + bit
-			row := shard[rowStart:nlPos]
-			rowStart = nlPos + 1
-			nls &^= uint64(1) << uint(bit)
-			if err := emitRow(row); err != nil {
-				return readCnt, emitCnt, err
+		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
+		_, delims, nls := simd.ResolveCSVMasks(blk, cm, delim, &st)
+		if maxCol < 0 {
+			for nls != 0 {
+				bit := bits.TrailingZeros64(nls)
+				nls &^= uint64(1) << uint(bit)
+				if err := finishRow(i + bit); err != nil {
+					*colBuf = cols
+					return readCnt, emitCnt, err
+				}
+				if isLimit && wa.collectedCount() >= wa.st.limitN {
+					*colBuf = cols
+					return readCnt, emitCnt, nil
+				}
 			}
-			if isLimit && len(wa.collected) >= wa.st.limitN {
-				return readCnt, emitCnt, nil
+			i += 64
+			continue
+		}
+		events := delims | nls
+		for events != 0 {
+			bit := bits.TrailingZeros64(events)
+			mask := uint64(1) << uint(bit)
+			events &^= mask
+			pos := i + bit
+			if (delims & mask) != 0 {
+				if len(cols) <= maxCol {
+					cols = append(cols, makeCSVCellValue(shard[cellStart:pos]))
+				}
+				cellStart = pos + 1
+			} else {
+				if err := finishRow(pos); err != nil {
+					*colBuf = cols
+					return readCnt, emitCnt, err
+				}
+				if isLimit && wa.collectedCount() >= wa.st.limitN {
+					*colBuf = cols
+					return readCnt, emitCnt, nil
+				}
 			}
 		}
 		i += 64
 	}
 	if i < n {
 		tail := shard[i:]
-		m := simd.ClassifyTail(tail, delim)
-		_, _, nls := simd.ResolveCSVBlockBytes(tail, m, delim, &st)
-		for nls != 0 {
-			bit := bits.TrailingZeros64(nls)
-			nlPos := i + bit
-			row := shard[rowStart:nlPos]
-			rowStart = nlPos + 1
-			nls &^= uint64(1) << uint(bit)
-			if err := emitRow(row); err != nil {
-				return readCnt, emitCnt, err
-			}
-			if isLimit && len(wa.collected) >= wa.st.limitN {
-				return readCnt, emitCnt, nil
+		cm := simd.ClassifyCSVTail(tail, delim)
+		_, delims, nls := simd.ResolveCSVMasks(tail, cm, delim, &st)
+		events := delims | nls
+		if maxCol < 0 {
+			events = nls
+		}
+		for events != 0 {
+			bit := bits.TrailingZeros64(events)
+			mask := uint64(1) << uint(bit)
+			events &^= mask
+			pos := i + bit
+			if maxCol >= 0 && (delims&mask) != 0 {
+				if len(cols) <= maxCol {
+					cols = append(cols, makeCSVCellValue(shard[cellStart:pos]))
+				}
+				cellStart = pos + 1
+			} else {
+				if err := finishRow(pos); err != nil {
+					*colBuf = cols
+					return readCnt, emitCnt, err
+				}
+				if isLimit && wa.collectedCount() >= wa.st.limitN {
+					*colBuf = cols
+					return readCnt, emitCnt, nil
+				}
 			}
 		}
 	}
-	if rowStart < n && !(isLimit && len(wa.collected) >= wa.st.limitN) {
-		if err := emitRow(shard[rowStart:]); err != nil {
+	if rowStart < n && !(isLimit && wa.collectedCount() >= wa.st.limitN) {
+		if err := finishRow(n); err != nil {
+			*colBuf = cols
 			return readCnt, emitCnt, err
 		}
 	}
+	*colBuf = cols
 	return readCnt, emitCnt, nil
 }
 
-func (q *Query) evalOneTabularRow(cols []Value, headerMap map[string]int, headerNames []string, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, emitCnt *int64, wa *workerAgg) error {
+func (q *Query) evalOneTabularRow(cols []Value, headerMap map[string]int, headerNames []string, slotCols *[64]int32, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, emitCnt *int64, wa *workerAgg) error {
 	ec.scratch = ec.scratch[:0]
 	ec.hasRootSlots = false
 	ec.csvCols = cols
+	ec.csvSlotCols = slotCols
 	ec.csvHeaderIdx = headerMap
 
 	rootVal := Value{kind: KindObject}
@@ -1836,7 +3300,7 @@ func (q *Query) evalOneTabularRow(cols []Value, headerMap map[string]int, header
 				}
 			}
 			b = append(b, '}')
-			rootVal = Value{kind: KindObject, raw: ec.allocScratch(b)}
+			rootVal = compactObjectValue(ec.allocScratch(b))
 		} else {
 			b = append(b, '[')
 			for i, c := range cols {
@@ -1846,7 +3310,7 @@ func (q *Query) evalOneTabularRow(cols []Value, headerMap map[string]int, header
 				b = appendCSVAutoTypedJSON(b, c)
 			}
 			b = append(b, ']')
-			rootVal = Value{kind: KindArray, raw: ec.allocScratch(b)}
+			rootVal = compactArrayValue(ec.allocScratch(b))
 		}
 	}
 	return q.evalStagesBounded(0, stopStage, rootVal, ec, cfg, out, emitCnt, wa)
@@ -1860,13 +3324,14 @@ func appendCSVAutoTypedJSON(dst []byte, c Value) []byte {
 			}
 		}
 	}
+	plain := c.raw
 	var tmp [128]byte
-	plain, _ := c.StringBytes(tmp[:0])
+	if c.hasEsc {
+		plain, _ = c.StringBytes(tmp[:0])
+	}
 	return appendQuotedJSONString(dst, plain)
 }
 
-// computeCSVNeedsRoot reports whether a CSV/TSV row must be materialized as a JSON object/array
-// because an active stage or the final unprojected output reads `.` directly.
 func (q *Query) computeCSVNeedsRoot() bool {
 	curIsRoot := true
 	for i := range q.stages {
@@ -1876,14 +3341,21 @@ func (q *Query) computeCSVNeedsRoot() bool {
 			if curIsRoot && exprUsesIdentity(st.expr) {
 				return true
 			}
-		case stageSortBy:
+		case stageSortBy, stageReverse, stageLimit:
 			if curIsRoot {
 				return true
 			}
-		case stageReverse, stageLimit:
-			// cur remains unchanged
-		case stageIter, stageFormatTSV, stageFormatCSV:
+		case stageIter:
 			if curIsRoot {
+				return true
+			}
+			curIsRoot = false
+		case stageFormatTSV, stageFormatCSV:
+			if st.expr != nil {
+				if curIsRoot && exprUsesIdentity(st.expr) {
+					return true
+				}
+			} else if curIsRoot {
 				return true
 			}
 			curIsRoot = false
@@ -1916,7 +3388,7 @@ func exprUsesIdentity(n *exprNode) bool {
 	if n.kind == exprIdentity {
 		return true
 	}
-	if n.kind == exprCall1 && (n.fnName == "keys" || n.fnName == "has" || (n.arg == nil && (n.fnName == "length" || n.fnName == "type" || n.fnName == "tostring" || n.fnName == "tonumber"))) {
+	if n.kind == exprCall1 && (n.fnCode == fnKeys || n.fnCode == fnHas || (n.arg == nil && (n.fnCode == fnLength || n.fnCode == fnType || n.fnCode == fnToString || n.fnCode == fnToNumber))) {
 		return true
 	}
 	if n.kind == exprPipe {
@@ -1938,7 +3410,14 @@ func exprUsesIdentity(n *exprNode) bool {
 	return false
 }
 
-// --- Streaming Chunk Reader for NDJSON / CSV / TSV io.Reader ---
+// --- Recycled-Buffer Streaming Ring for NDJSON / CSV / TSV io.Reader ---
+
+type streamChunkTask struct {
+	seq    int64
+	data   []byte
+	rawBuf []byte
+	atEOF  bool
+}
 
 func (q *Query) execStreamingChunks(first []byte, initBytes int64, r io.Reader, fmtMode Format, w io.Writer, cfg *execConfig) error {
 	delim := byte(',')
@@ -1991,210 +3470,713 @@ func (q *Query) execStreamingChunks(first []byte, initBytes int64, r io.Reader, 
 		}
 	}
 
+	slotCols, maxCol := q.bindCSVColumns(headerMap)
+	if eof {
+		return q.execStreamingEOFRemainder(carry, totalBytes, fmtMode, headerMap, headerNames, &slotCols, maxCol, w, cfg)
+	}
+	return q.execStreamingChunksWithHeader(carry, totalBytes, r, fmtMode, headerMap, headerNames, &slotCols, maxCol, w, cfg)
+}
+
+func (q *Query) execStreamingEOFRemainder(carry []byte, totalBytes int64, fmtMode Format, headerMap map[string]int, headerNames []string, slotCols *[64]int32, maxCol int, w io.Writer, cfg *execConfig) error {
+	delim := byte(',')
+	rfcQuotes := fmtMode == FormatCSV
+	if fmtMode == FormatTSV {
+		delim = '\t'
+	}
+	redIdx := q.firstReducerIdx()
+	if redIdx >= 0 {
+		wa := newWorkerAgg(&q.stages[redIdx], 0, cfg.maxMemory)
+		var memUsed atomic.Int64
+		wa.sharedMem = &memUsed
+		var ec evalCtx
+		var colBuf []Value
+		var rd int64
+		var err error
+		if len(carry) > 0 {
+			if fmtMode == FormatCSV || fmtMode == FormatTSV {
+				rd, _, err = q.processTabularShard(carry, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, wa)
+			} else {
+				rd, _, err = q.processJSONLShard(carry, carry, true, redIdx, &ec, cfg, nil, wa)
+			}
+			var mlErr *multiLineJSONError
+			if errors.As(err, &mlErr) {
+				recs, serr := sliceMultiLineJSONValues(carry, cfg.strict)
+				if serr != nil {
+					return serr
+				}
+				if cfg.stats != nil {
+					cfg.stats.BytesRead = totalBytes
+				}
+				return q.execRecordSlices(recs, w, cfg)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if cfg.stats != nil {
+			cfg.stats.BytesRead = totalBytes
+			cfg.stats.RecordsRead += rd
+		}
+		return q.finishReducer(redIdx, []*workerAgg{wa}, w, cfg)
+	}
+	bufPtr, out := getOutBuf(cfg.maxMemory)
+	defer func() { putOutBuf(bufPtr, out) }()
+	var ec evalCtx
+	var colBuf []Value
+	var rd, em int64
+	var err error
+	if len(carry) > 0 {
+		if fmtMode == FormatCSV || fmtMode == FormatTSV {
+			rd, em, err = q.processTabularShard(carry, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, len(q.stages), &ec, &colBuf, cfg, &out, nil)
+		} else {
+			rd, em, err = q.processJSONLShard(carry, carry, true, len(q.stages), &ec, cfg, &out, nil)
+		}
+		if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+			return ErrLimitExceeded
+		}
+		var mlErr *multiLineJSONError
+		if errors.As(err, &mlErr) {
+			if len(out) > 0 {
+				if _, werr := w.Write(out); werr != nil {
+					return werr
+				}
+				out = out[:0]
+			}
+			if cfg.stats != nil {
+				cfg.stats.BytesRead = totalBytes
+			}
+			return q.finishMultiLineTailBytes(carry[mlErr.relOff:], w, cfg, rd, em)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if len(out) > 0 {
+		if _, werr := w.Write(out); werr != nil {
+			return werr
+		}
+	}
+	if cfg.stats != nil {
+		cfg.stats.BytesRead = totalBytes
+		cfg.stats.RecordsRead += rd
+		cfg.stats.RecordsEmitted += em
+	}
+	return nil
+}
+
+// isCompleteJSONLBoundary checks in O(1) (~25 ns per 1 MiB chunk) that a newline cut at buf[:cut]
+// cannot split an in-progress multi-line RFC-8259 JSON object or array across chunks.
+func isCompleteJSONLBoundary(buf []byte, cut int) bool {
+	nextPos := skipWS(buf, cut)
+	if nextPos >= len(buf) {
+		return false
+	}
+	nc := buf[nextPos]
+	if nc == ':' || nc == ',' || nc == '}' || nc == ']' {
+		return false
+	}
+	end := cut
+	for end > 0 && (buf[end-1] == '\n' || buf[end-1] == '\r' || buf[end-1] == ' ' || buf[end-1] == '\t') {
+		end--
+	}
+	if end == 0 {
+		return true
+	}
+	lineStart := bytes.LastIndexByte(buf[:end], '\n') + 1
+	line := buf[lineStart:end]
+	lp := skipHorizontalWS(line, 0)
+	if lp >= len(line) {
+		return true
+	}
+	for lp < len(line) {
+		endV, ok := skipValueFast(line, lp)
+		if !ok {
+			return false
+		}
+		lp = skipHorizontalWS(line, endV)
+	}
+	return true
+}
+
+func chunkContainsMultiLineJSON(buf []byte, atEOF bool) bool {
+	off := 0
+	for off < len(buf) {
+		lineStart := off
+		nl := bytes.IndexByte(buf[off:], '\n')
+		var line []byte
+		if nl < 0 {
+			line = buf[off:]
+			off = len(buf)
+		} else {
+			line = buf[off : off+nl]
+			off += nl + 1
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		lp := skipHorizontalWS(line, 0)
+		if lp >= len(line) {
+			continue
+		}
+		for lp < len(line) {
+			endV, ok := skipValueFast(line, lp)
+			if !ok {
+				if (line[lp] == '{' || line[lp] == '[') && probeMultiLineJSON(buf[lineStart+lp:], atEOF) {
+					return true
+				}
+				break
+			}
+			nextLP := skipHorizontalWS(line, endV)
+			if nextLP < len(line) && !lineRemainderValidJSONValues(line[nextLP:], false) {
+				break
+			}
+			lp = nextLP
+		}
+	}
+	return false
+}
+
+func (q *Query) processSelfContainedMultiLineTail(tail []byte, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, emitCnt int64, err error) {
+	recs, err := sliceMultiLineJSONValues(tail, cfg.strict)
+	if err != nil {
+		return 0, 0, err
+	}
+	isLimit := wa != nil && wa.st.kind == stageLimit
+	for _, raw := range recs {
+		if isLimit && wa.collectedCount() >= wa.st.limitN {
+			break
+		}
+		if cfg.maxMemory > 0 && int64(len(raw)) > cfg.maxMemory {
+			return readCnt, emitCnt, ErrLimitExceeded
+		}
+		readCnt++
+		if err := q.processOneJSONRecord(raw, stopStage, ec, cfg, out, &emitCnt, wa); err != nil {
+			if cfg.strict || err == ErrLimitExceeded {
+				return readCnt, emitCnt, err
+			}
+		}
+		if out != nil && cfg.maxMemory > 0 && int64(len(*out)) > cfg.maxMemory {
+			return readCnt, emitCnt, ErrLimitExceeded
+		}
+	}
+	return readCnt, emitCnt, nil
+}
+
+func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64, r io.Reader, fmtMode Format, headerMap map[string]int, headerNames []string, slotCols *[64]int32, maxCol int, w io.Writer, cfg *execConfig) error {
+	delim := byte(',')
+	rfcQuotes := false
+	if fmtMode == FormatCSV {
+		rfcQuotes = true
+	} else if fmtMode == FormatTSV {
+		delim = '\t'
+	}
+	autoJSONL := cfg.format == FormatAuto && fmtMode != FormatCSV && fmtMode != FormatTSV
+
 	redIdx := q.firstReducerIdx()
 	isLimit := redIdx >= 0 && q.stages[redIdx].kind == stageLimit
-	var quoteState simd.ScanState
 
-	batchCap := max(1, cfg.workers)
-	if isLimit {
-		batchCap = 1
-	}
-	if cfg.maxMemory > 0 {
-		maxB := int(max(int64(1), min(int64(batchCap), cfg.maxMemory/defaultChunkSize)))
-		batchCap = maxB
-	}
-
-	var allAggs []*workerAgg
-	var memUsed atomic.Int64
-	var limitAgg *workerAgg
-	if isLimit {
-		limitAgg = newWorkerAgg(&q.stages[redIdx], 0, cfg.maxMemory)
-		limitAgg.sharedMem = &memUsed
-	}
-
-	var totalRead atomic.Int64
-	var totalEmitted int64
-	globalShardSeq := 0
-
-	chunkAlloc64 := int64(defaultChunkSize)
+	chunkAlloc64 := int64(preadChunkSize)
 	if cfg.maxMemory > 0 {
 		chunkAlloc64 = min(chunkAlloc64, max(int64(4096), cfg.maxMemory/4))
 	}
 	chunkAlloc := int(chunkAlloc64)
 
-	for !eof || len(carry) > 0 {
-		if err := cfg.ctx.Err(); err != nil {
-			return err
-		}
-		if isLimit && len(limitAgg.collected) >= q.stages[redIdx].limitN {
-			break
-		}
+	// Fast sequential limit(N) streaming path with 1 recycled buffer:
+	if isLimit {
+		limitAgg := newWorkerAgg(&q.stages[redIdx], 0, cfg.maxMemory)
+		var memUsed atomic.Int64
+		limitAgg.sharedMem = &memUsed
+		var quoteState simd.ScanState
+		var ec evalCtx
+		var colBuf []Value
+		carry := make([]byte, len(initCarry))
+		copy(carry, initCarry)
+		buf := make([]byte, chunkAlloc+(64<<10))
+		totalBytes := initBytes
+		var totalRead int64
+		eof := false
+		seq := int64(0)
 
-		var chunks [][]byte
-		for len(chunks) < batchCap && !eof {
+		for (!eof || len(carry) > 0) && limitAgg.collectedCount() < q.stages[redIdx].limitN {
+			if err := cfg.ctx.Err(); err != nil {
+				return err
+			}
 			if cfg.maxMemory > 0 && int64(len(carry)) > cfg.maxMemory {
 				return ErrLimitExceeded
 			}
-			buf := make([]byte, len(carry)+chunkAlloc)
-			copy(buf, carry)
-			nr, hitEOF, err := readUntilFullOrEOF(r, buf[len(carry):])
+			need := len(carry) + chunkAlloc
+			if cap(buf) < need {
+				buf = make([]byte, need)
+			}
+			cur := buf[:need]
+			copy(cur, carry)
+			nr := 0
+			if !eof {
+				var hitEOF bool
+				var err error
+				nr, hitEOF, err = readUntilFullOrEOF(r, cur[len(carry):])
+				if err != nil {
+					return err
+				}
+				totalBytes += int64(nr)
+				if hitEOF {
+					eof = true
+				}
+			}
+			cur = cur[:len(carry)+nr]
+			carry = carry[:0]
+			if len(cur) == 0 {
+				break
+			}
+			var chunk []byte
+			if eof {
+				chunk = cur
+			} else {
+				cut := findSafeRecordCut(cur, delim, rfcQuotes, &quoteState)
+				if cut <= 0 {
+					if cfg.maxMemory > 0 && int64(len(cur)) > cfg.maxMemory {
+						return ErrLimitExceeded
+					}
+					carry = append(carry[:0], cur...)
+					continue
+				}
+				if autoJSONL && !isCompleteJSONLBoundary(cur, cut) && chunkContainsMultiLineJSON(cur, false) {
+					limitAgg.beginShard(seq)
+					tailCfg := *cfg
+					var tailStats Stats
+					tailCfg.stats = &tailStats
+					if err := q.execMultiLineJSONStreamInto(cur, totalBytes, r, w, &tailCfg, limitAgg); err != nil {
+						return err
+					}
+					totalBytes = tailStats.BytesRead
+					totalRead += tailStats.RecordsRead
+					break
+				}
+				chunk = cur[:cut]
+				carry = append(carry[:0], cur[cut:]...)
+			}
+			limitAgg.beginShard(seq)
+			seq++
+			var rd int64
+			var err error
+			if fmtMode == FormatCSV || fmtMode == FormatTSV {
+				rd, _, err = q.processTabularShard(chunk, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, limitAgg)
+			} else {
+				rd, _, err = q.processJSONLShard(chunk, chunk, eof, redIdx, &ec, cfg, nil, limitAgg)
+			}
+			totalRead += rd
+			var mlErr *multiLineJSONError
+			if errors.As(err, &mlErr) {
+				rem := make([]byte, len(chunk[mlErr.relOff:])+len(carry))
+				n1 := copy(rem, chunk[mlErr.relOff:])
+				copy(rem[n1:], carry)
+				tailCfg := *cfg
+				var tailStats Stats
+				tailCfg.stats = &tailStats
+				var remR io.Reader = bytes.NewReader(nil)
+				if !eof {
+					remR = r
+				}
+				if err := q.execMultiLineJSONStreamInto(rem, totalBytes, remR, w, &tailCfg, limitAgg); err != nil {
+					return err
+				}
+				totalBytes = tailStats.BytesRead
+				totalRead += tailStats.RecordsRead
+				break
+			}
 			if err != nil {
 				return err
 			}
-			totalBytes += int64(nr)
+		}
+		if cfg.stats != nil {
+			cfg.stats.BytesRead = totalBytes
+			cfg.stats.RecordsRead += totalRead
+		}
+		return q.finishReducer(redIdx, []*workerAgg{limitAgg}, w, cfg)
+	}
+
+	workers := max(1, cfg.workers)
+	poolSize := workers + 2
+	if cfg.maxMemory > 0 {
+		maxPool := int(max(int64(2), cfg.maxMemory/max(int64(1), int64(chunkAlloc)+int64(outBufPoolCap))))
+		if maxPool < poolSize {
+			poolSize = maxPool
+			workers = max(1, poolSize-1)
+		}
+	}
+
+	freeBufs := make(chan []byte, poolSize)
+	baseCap := chunkAlloc + (64 << 10)
+	for range poolSize {
+		freeBufs <- make([]byte, baseCap)
+	}
+	returnBuf := func(b []byte) {
+		if cap(b) > baseCap*4 && cfg.maxMemory > 0 {
+			b = make([]byte, baseCap)
+		}
+		freeBufs <- b[:cap(b)]
+	}
+
+	workCh := make(chan streamChunkTask, poolSize)
+	ctx, cancel := context.WithCancel(cfg.ctx)
+	defer cancel()
+
+	var totalBytesAtomic atomic.Int64
+	totalBytesAtomic.Store(initBytes)
+	var readerErr atomic.Pointer[errBox]
+	var multiLineSwitchBuf []byte
+	var multiLineSwitchEOF bool
+	var multiLineSwitchSeq int64
+
+	// Overlapped reader goroutine filling recycled buffers from freeBufs and cutting record-safe chunks:
+	go func() {
+		defer close(workCh)
+		var quoteState simd.ScanState
+		carry := make([]byte, len(initCarry))
+		copy(carry, initCarry)
+		eof := false
+		seq := int64(0)
+
+		acquireBuf := func(minCap int) ([]byte, bool) {
+			select {
+			case <-ctx.Done():
+				return nil, false
+			case b := <-freeBufs:
+				if cap(b) < minCap {
+					b = make([]byte, minCap)
+				}
+				return b, true
+			}
+		}
+
+		// If initCarry already exceeds chunkAlloc, drain complete prefix chunks from initCarry first:
+		for len(carry) >= chunkAlloc {
+			cut := findSafeRecordCut(carry, delim, rfcQuotes, &quoteState)
+			if cut <= 0 {
+				break
+			}
+			if autoJSONL && !isCompleteJSONLBoundary(carry, cut) && chunkContainsMultiLineJSON(carry, false) {
+				multiLineSwitchBuf = bytes.Clone(carry)
+				multiLineSwitchEOF = false
+				multiLineSwitchSeq = seq
+				return
+			}
+			b, ok := acquireBuf(cut)
+			if !ok {
+				return
+			}
+			b = b[:cut]
+			copy(b, carry[:cut])
+			carry = append(carry[:0], carry[cut:]...)
+			select {
+			case <-ctx.Done():
+				returnBuf(b)
+				return
+			case workCh <- streamChunkTask{seq: seq, data: b, rawBuf: b, atEOF: false}:
+				seq++
+			}
+		}
+
+		for !eof {
+			if err := ctx.Err(); err != nil {
+				return
+			}
+			if cfg.maxMemory > 0 && int64(len(carry)) > cfg.maxMemory {
+				readerErr.CompareAndSwap(nil, &errBox{err: ErrLimitExceeded})
+				cancel()
+				return
+			}
+			need := len(carry) + chunkAlloc
+			rawBuf, ok := acquireBuf(need)
+			if !ok {
+				return
+			}
+			buf := rawBuf[:need]
+			copy(buf, carry)
+			nr, hitEOF, err := readUntilFullOrEOF(r, buf[len(carry):])
+			if nr > 0 {
+				totalBytesAtomic.Add(int64(nr))
+			}
+			if err != nil {
+				returnBuf(rawBuf)
+				readerErr.CompareAndSwap(nil, &errBox{err: err})
+				cancel()
+				return
+			}
 			buf = buf[:len(carry)+nr]
 			carry = carry[:0]
 			if hitEOF {
 				eof = true
 			}
 			if len(buf) == 0 {
+				returnBuf(rawBuf)
 				break
 			}
 			if eof {
-				chunks = append(chunks, buf)
+				if cfg.maxMemory > 0 && bytes.IndexByte(buf, '\n') < 0 && int64(len(buf)) > cfg.maxMemory {
+					returnBuf(rawBuf)
+					readerErr.CompareAndSwap(nil, &errBox{err: ErrLimitExceeded})
+					cancel()
+					return
+				}
+				select {
+				case <-ctx.Done():
+					returnBuf(rawBuf)
+					return
+				case workCh <- streamChunkTask{seq: seq, data: buf, rawBuf: rawBuf, atEOF: true}:
+					seq++
+				}
 				break
 			}
 			cut := findSafeRecordCut(buf, delim, rfcQuotes, &quoteState)
 			if cut <= 0 {
 				if cfg.maxMemory > 0 && int64(len(buf)) > cfg.maxMemory {
-					return ErrLimitExceeded
+					returnBuf(rawBuf)
+					readerErr.CompareAndSwap(nil, &errBox{err: ErrLimitExceeded})
+					cancel()
+					return
 				}
 				carry = append(carry[:0], buf...)
+				returnBuf(rawBuf)
 				continue
 			}
-			chunks = append(chunks, buf[:cut])
+			if autoJSONL && !isCompleteJSONLBoundary(buf, cut) && chunkContainsMultiLineJSON(buf, false) {
+				multiLineSwitchBuf = bytes.Clone(buf)
+				multiLineSwitchEOF = false
+				multiLineSwitchSeq = seq
+				returnBuf(rawBuf)
+				return
+			}
 			carry = append(carry[:0], buf[cut:]...)
-		}
-		if len(chunks) == 0 && len(carry) > 0 && eof {
-			chunks = append(chunks, bytes.Clone(carry))
-			carry = carry[:0]
-		}
-		if len(chunks) == 0 {
-			break
+			select {
+			case <-ctx.Done():
+				returnBuf(rawBuf)
+				return
+			case workCh <- streamChunkTask{seq: seq, data: buf[:cut], rawBuf: rawBuf, atEOF: false}:
+				seq++
+			}
 		}
 
-		if isLimit {
-			var ec evalCtx
-			var colBuf []Value
-			for _, ch := range chunks {
-				if len(limitAgg.collected) >= q.stages[redIdx].limitN {
-					break
-				}
-				var rd int64
-				var err error
-				if fmtMode == FormatCSV || fmtMode == FormatTSV {
-					rd, _, err = q.processTabularShard(ch, delim, rfcQuotes, headerMap, headerNames, redIdx, &ec, &colBuf, cfg, nil, limitAgg)
-				} else {
-					rd, _, err = q.processJSONLShard(ch, redIdx, &ec, cfg, nil, limitAgg)
-				}
-				totalRead.Add(rd)
-				if err != nil {
-					return err
-				}
+		if len(carry) > 0 {
+			rawBuf, ok := acquireBuf(len(carry))
+			if !ok {
+				return
 			}
-			continue
+			buf := rawBuf[:len(carry)]
+			copy(buf, carry)
+			select {
+			case <-ctx.Done():
+				returnBuf(rawBuf)
+			case workCh <- streamChunkTask{seq: seq, data: buf, rawBuf: rawBuf, atEOF: true}:
+			}
 		}
+	}()
 
-		if redIdx >= 0 {
-			batchAggs := make([]*workerAgg, len(chunks))
-			for i := range chunks {
-				batchAggs[i] = newWorkerAgg(&q.stages[redIdx], globalShardSeq, cfg.maxMemory)
-				batchAggs[i].sharedMem = &memUsed
-				globalShardSeq++
-			}
-			var wg sync.WaitGroup
-			var firstErr atomic.Pointer[errBox]
-			for idx, ch := range chunks {
-				wg.Add(1)
-				go func(cIdx int, chunk []byte) {
-					defer wg.Done()
-					var ec evalCtx
-					var colBuf []Value
+	var totalRead atomic.Int64
+
+	// Reducer path: exactly O(workers) persistent workerAggs across the entire stream (zero allAggs leak!).
+	if redIdx >= 0 {
+		aggs := make([]*workerAgg, workers)
+		var memUsed atomic.Int64
+		for i := range workers {
+			aggs[i] = newWorkerAgg(&q.stages[redIdx], i, cfg.maxMemory)
+			aggs[i].sharedMem = &memUsed
+		}
+		var firstErr atomic.Pointer[errBox]
+		var wg sync.WaitGroup
+		for wIdx := range workers {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				wa := aggs[workerID]
+				var ec evalCtx
+				var colBuf []Value
+				for task := range workCh {
+					if firstErr.Load() != nil {
+						returnBuf(task.rawBuf)
+						continue
+					}
+					wa.beginShard(task.seq)
 					var rd int64
 					var err error
 					if fmtMode == FormatCSV || fmtMode == FormatTSV {
-						rd, _, err = q.processTabularShard(chunk, delim, rfcQuotes, headerMap, headerNames, redIdx, &ec, &colBuf, cfg, nil, batchAggs[cIdx])
+						rd, _, err = q.processTabularShard(task.data, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, wa)
 					} else {
-						rd, _, err = q.processJSONLShard(chunk, redIdx, &ec, cfg, nil, batchAggs[cIdx])
-					}
-					if err != nil {
-						firstErr.CompareAndSwap(nil, &errBox{err: err})
-						return
-					}
-					totalRead.Add(rd)
-				}(idx, ch)
-			}
-			wg.Wait()
-			if eb := firstErr.Load(); eb != nil {
-				return eb.err
-			}
-			allAggs = append(allAggs, batchAggs...)
-		} else {
-			results := make([]chunkResult, len(chunks))
-			var wg sync.WaitGroup
-			for idx, ch := range chunks {
-				wg.Add(1)
-				go func(cIdx int, chunk []byte) {
-					defer wg.Done()
-					var ec evalCtx
-					var colBuf []Value
-					bp := outBufPool.Get().(*[]byte)
-					buf := (*bp)[:0]
-					var rd, em int64
-					var err error
-					if fmtMode == FormatCSV || fmtMode == FormatTSV {
-						rd, em, err = q.processTabularShard(chunk, delim, rfcQuotes, headerMap, headerNames, len(q.stages), &ec, &colBuf, cfg, &buf, nil)
-					} else {
-						rd, em, err = q.processJSONLShard(chunk, len(q.stages), &ec, cfg, &buf, nil)
-					}
-					if cfg.maxMemory > 0 && int64(len(buf)) > cfg.maxMemory && err == nil {
-						err = ErrLimitExceeded
-					}
-					*bp = buf
-					results[cIdx] = chunkResult{idx: cIdx, bufPtr: bp, read: rd, emitted: em, err: err}
-				}(idx, ch)
-			}
-			wg.Wait()
-			var batchErr error
-			for _, res := range results {
-				out := *res.bufPtr
-				if batchErr == nil && res.err != nil {
-					batchErr = res.err
-				}
-				if batchErr == nil {
-					totalRead.Add(res.read)
-					totalEmitted += res.emitted
-					if len(out) > 0 {
-						if _, werr := w.Write(out); werr != nil {
-							batchErr = werr
+						rd, _, err = q.processJSONLShard(task.data, task.data, true, redIdx, &ec, cfg, nil, wa)
+						var mlErr *multiLineJSONError
+						if errors.As(err, &mlErr) {
+							var rd2 int64
+							rd2, _, err = q.processSelfContainedMultiLineTail(task.data[mlErr.relOff:], redIdx, &ec, cfg, nil, wa)
+							rd += rd2
 						}
 					}
+					returnBuf(task.rawBuf)
+					if err != nil {
+						firstErr.CompareAndSwap(nil, &errBox{err: err})
+						cancel()
+						continue
+					}
+					totalRead.Add(rd)
 				}
-				*res.bufPtr = out[:0]
-				outBufPool.Put(res.bufPtr)
-			}
-			if batchErr != nil {
-				return batchErr
-			}
+			}(wIdx)
 		}
+		wg.Wait()
+		if eb := firstErr.Load(); eb != nil {
+			return eb.err
+		}
+		if eb := readerErr.Load(); eb != nil {
+			return eb.err
+		}
+		if err := cfg.ctx.Err(); err != nil {
+			return err
+		}
+		if len(multiLineSwitchBuf) > 0 {
+			tailAgg := newWorkerAgg(&q.stages[redIdx], workers, cfg.maxMemory)
+			tailAgg.sharedMem = &memUsed
+			tailAgg.beginShard(multiLineSwitchSeq)
+			tailCfg := *cfg
+			var tailStats Stats
+			tailCfg.stats = &tailStats
+			var remR io.Reader = r
+			if multiLineSwitchEOF {
+				remR = bytes.NewReader(nil)
+			}
+			if err := q.execMultiLineJSONStreamInto(multiLineSwitchBuf, totalBytesAtomic.Load(), remR, w, &tailCfg, tailAgg); err != nil {
+				return err
+			}
+			totalBytesAtomic.Store(tailStats.BytesRead)
+			totalRead.Add(tailStats.RecordsRead)
+			aggs = append(aggs, tailAgg)
+		}
+		if cfg.stats != nil {
+			cfg.stats.BytesRead = totalBytesAtomic.Load()
+			cfg.stats.RecordsRead += totalRead.Load()
+		}
+		return q.finishReducer(redIdx, aggs, w, cfg)
 	}
 
-	if err := cfg.ctx.Err(); err != nil {
-		return err
+	// Non-reducer ordered streaming path: persistent workers + sequential writer reorder window.
+	window := workers * 2
+	if cfg.maxMemory > 0 {
+		window = int(max(int64(1), min(int64(window), cfg.maxMemory/int64(outBufPoolCap))))
+	}
+	sem := make(chan struct{}, window)
+	resCh := make(chan chunkResult, window)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var ec evalCtx
+			var colBuf []Value
+			for task := range workCh {
+				select {
+				case <-ctx.Done():
+					returnBuf(task.rawBuf)
+					continue
+				case sem <- struct{}{}:
+				}
+				bp, buf := getOutBuf(cfg.maxMemory)
+				var rd, em int64
+				var err error
+				if fmtMode == FormatCSV || fmtMode == FormatTSV {
+					rd, em, err = q.processTabularShard(task.data, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, len(q.stages), &ec, &colBuf, cfg, &buf, nil)
+				} else {
+					rd, em, err = q.processJSONLShard(task.data, task.data, true, len(q.stages), &ec, cfg, &buf, nil)
+					var mlErr *multiLineJSONError
+					if errors.As(err, &mlErr) {
+						var rd2, em2 int64
+						rd2, em2, err = q.processSelfContainedMultiLineTail(task.data[mlErr.relOff:], len(q.stages), &ec, cfg, &buf, nil)
+						rd += rd2
+						em += em2
+					}
+				}
+				returnBuf(task.rawBuf)
+				if cfg.maxMemory > 0 && int64(len(buf)) > cfg.maxMemory && err == nil {
+					err = ErrLimitExceeded
+				}
+				*bp = buf
+				select {
+				case resCh <- chunkResult{idx: task.seq, bufPtr: bp, read: rd, emitted: em, err: err}:
+				case <-ctx.Done():
+					putOutBuf(bp, buf)
+					<-sem
+				}
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+
+	pending := make(map[int64]chunkResult, window)
+	expect := int64(0)
+	var totalEmitted int64
+	var retErr error
+
+	for res := range resCh {
+		if res.err != nil && retErr == nil {
+			retErr = res.err
+			cancel()
+		}
+		pending[res.idx] = res
+		for {
+			cur, ok := pending[expect]
+			if !ok {
+				break
+			}
+			delete(pending, expect)
+			expect++
+			out := *cur.bufPtr
+			if retErr == nil {
+				totalRead.Add(cur.read)
+				totalEmitted += cur.emitted
+				if len(out) > 0 {
+					if _, werr := w.Write(out); werr != nil {
+						retErr = werr
+						cancel()
+					}
+				}
+			}
+			putOutBuf(cur.bufPtr, out)
+			<-sem
+		}
+	}
+	for _, rem := range pending {
+		putOutBuf(rem.bufPtr, *rem.bufPtr)
+	}
+	if retErr == nil {
+		if eb := readerErr.Load(); eb != nil {
+			retErr = eb.err
+		}
+	}
+	if retErr == nil {
+		retErr = cfg.ctx.Err()
+	}
+	if retErr != nil {
+		return retErr
+	}
+	if len(multiLineSwitchBuf) > 0 {
+		tailCfg := *cfg
+		var tailStats Stats
+		tailCfg.stats = &tailStats
+		var remR io.Reader = r
+		if multiLineSwitchEOF {
+			remR = bytes.NewReader(nil)
+		}
+		if err := q.execMultiLineJSONStream(multiLineSwitchBuf, totalBytesAtomic.Load(), remR, w, &tailCfg); err != nil {
+			return err
+		}
+		totalBytesAtomic.Store(tailStats.BytesRead)
+		totalRead.Add(tailStats.RecordsRead)
+		totalEmitted += tailStats.RecordsEmitted
 	}
 	if cfg.stats != nil {
-		cfg.stats.BytesRead = totalBytes
+		cfg.stats.BytesRead = totalBytesAtomic.Load()
 		cfg.stats.RecordsRead += totalRead.Load()
 		cfg.stats.RecordsEmitted += totalEmitted
-	}
-	if isLimit {
-		return q.finishReducer(redIdx, []*workerAgg{limitAgg}, w, cfg)
-	}
-	if redIdx >= 0 {
-		if len(allAggs) == 0 {
-			return q.execEmptyAgg(w, cfg)
-		}
-		return q.finishReducer(redIdx, allAggs, w, cfg)
 	}
 	return nil
 }
@@ -2208,8 +4190,8 @@ func hasCompleteFirstRow(data []byte, delim byte, rfcQuotes bool) bool {
 	n := len(data)
 	for i+64 <= n {
 		blk := data[i : i+64]
-		m := simd.ClassifyBlock64((*[64]byte)(blk), delim)
-		_, _, nls := simd.ResolveCSVBlockBytes(blk, m, delim, &st)
+		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
+		_, _, nls := simd.ResolveCSVMasks(blk, cm, delim, &st)
 		if nls != 0 {
 			return true
 		}
@@ -2217,8 +4199,8 @@ func hasCompleteFirstRow(data []byte, delim byte, rfcQuotes bool) bool {
 	}
 	if i < n {
 		tail := data[i:]
-		m := simd.ClassifyTail(tail, delim)
-		_, _, nls := simd.ResolveCSVBlockBytes(tail, m, delim, &st)
+		cm := simd.ClassifyCSVTail(tail, delim)
+		_, _, nls := simd.ResolveCSVMasks(tail, cm, delim, &st)
 		if nls != 0 {
 			return true
 		}
@@ -2227,11 +4209,12 @@ func hasCompleteFirstRow(data []byte, delim byte, rfcQuotes bool) bool {
 }
 
 func findSafeRecordCut(buf []byte, delim byte, rfcQuotes bool, st *simd.ScanState) int {
-	if !rfcQuotes {
+	if !rfcQuotes || (st.PrevInString == 0 && bytes.IndexByte(buf, '"') < 0) {
 		idx := bytes.LastIndexByte(buf, '\n')
 		if idx < 0 {
 			return 0
 		}
+		*st = simd.ScanState{}
 		return idx + 1
 	}
 	lastCut := 0
@@ -2240,52 +4223,108 @@ func findSafeRecordCut(buf []byte, delim byte, rfcQuotes bool, st *simd.ScanStat
 	n := len(buf)
 	for i+64 <= n {
 		blk := buf[i : i+64]
-		m := simd.ClassifyBlock64((*[64]byte)(blk), delim)
-		_, _, nls := simd.ResolveCSVBlockBytes(blk, m, delim, &curSt)
+		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
+		_, _, nls := simd.ResolveCSVMasks(blk, cm, delim, &curSt)
 		if nls != 0 {
 			highestBit := 63 - bits.LeadingZeros64(nls)
 			lastCut = i + highestBit + 1
 		}
 		i += 64
 	}
+	if i < n {
+		tail := buf[i:]
+		cm := simd.ClassifyCSVTail(tail, delim)
+		_, _, nls := simd.ResolveCSVMasks(tail, cm, delim, &curSt)
+		if nls != 0 {
+			highestBit := 63 - bits.LeadingZeros64(nls)
+			lastCut = i + highestBit + 1
+		}
+	}
 	if lastCut > 0 {
-		// Immediately after an unquoted record '\n', quote state is clean cell-start outside quotes!
 		*st = simd.ScanState{}
 	}
 	return lastCut
 }
 
-// --- Stage Pipeline Evaluation & Vectorized Aggregations ---
+func appendPrettyJSONLine(dst []byte, v Value) []byte {
+	var cBuf [512]byte
+	compact := v.AppendJSON(cBuf[:0])
+	var iBuf bytes.Buffer
+	if err := json.Indent(&iBuf, compact, "", "  "); err == nil {
+		dst = append(dst, iBuf.Bytes()...)
+	} else {
+		dst = append(dst, compact...)
+	}
+	return append(dst, '\n')
+}
+
+func appendValueLine(dst []byte, v Value, cfg *execConfig) []byte {
+	if cfg.rawOut {
+		dst = v.AppendRaw(dst)
+		return append(dst, '\n')
+	}
+	if cfg.compact {
+		dst = v.AppendJSON(dst)
+		return append(dst, '\n')
+	}
+	return appendPrettyJSONLine(dst, v)
+}
+
+// --- Stage Pipeline Evaluation & Direct Terminal Emission ---
 
 func (q *Query) evalStagesBounded(stageIdx, stopStage int, cur Value, ec *evalCtx, cfg *execConfig, out *[]byte, emitCnt *int64, wa *workerAgg) error {
 	for stageIdx < stopStage {
 		st := &q.stages[stageIdx]
+		isTerminal := stageIdx == stopStage-1 && wa == nil && out != nil
+
 		switch st.kind {
 		case stageSelect:
-			if !evalNode(st.expr, cur, ec).Truthy() {
+			if !evalBool(st.expr, cur, ec) {
 				return nil
 			}
 			stageIdx++
 
 		case stageExpr:
+			// Direct terminal emission into *out for object/array projections (eliminating temp buffers & rescan):
+			if isTerminal && cfg.compact && st.expr != nil {
+				if st.expr.kind == exprObject {
+					*out = appendObjectExprJSON(*out, st.expr.obj, cur, ec)
+					*out = append(*out, '\n')
+					if emitCnt != nil {
+						*emitCnt++
+					}
+					return nil
+				}
+				if st.expr.kind == exprArray {
+					*out = appendArrayExprJSON(*out, st.expr.arr, cur, ec)
+					*out = append(*out, '\n')
+					if emitCnt != nil {
+						*emitCnt++
+					}
+					return nil
+				}
+			}
 			cur = evalNode(st.expr, cur, ec)
 			ec.hasRootSlots = false
 			ec.csvCols = nil
+			ec.csvSlotCols = nil
 			ec.csvHeaderIdx = nil
 			stageIdx++
 
 		case stageIter:
 			savedSlots := ec.hasRootSlots
 			savedCols := ec.csvCols
+			savedSlotCols := ec.csvSlotCols
 			savedHdr := ec.csvHeaderIdx
 			ec.hasRootSlots = false
 			ec.csvCols = nil
+			ec.csvSlotCols = nil
 			ec.csvHeaderIdx = nil
 			var iterErr error
 			isLimit := wa != nil && wa.st.kind == stageLimit
 			if cur.kind == KindArray {
 				ForEachArrayElem(cur.raw, func(elem Value) bool {
-					if isLimit && len(wa.collected) >= wa.st.limitN {
+					if isLimit && wa.collectedCount() >= wa.st.limitN {
 						return false
 					}
 					if err := q.evalStagesBounded(stageIdx+1, stopStage, elem, ec, cfg, out, emitCnt, wa); err != nil {
@@ -2296,7 +4335,7 @@ func (q *Query) evalStagesBounded(stageIdx, stopStage int, cur Value, ec *evalCt
 				})
 			} else if cur.kind == KindObject {
 				ForEachObjectMember(cur.raw, func(_ []byte, _ bool, val Value) bool {
-					if isLimit && len(wa.collected) >= wa.st.limitN {
+					if isLimit && wa.collectedCount() >= wa.st.limitN {
 						return false
 					}
 					if err := q.evalStagesBounded(stageIdx+1, stopStage, val, ec, cfg, out, emitCnt, wa); err != nil {
@@ -2308,19 +4347,40 @@ func (q *Query) evalStagesBounded(stageIdx, stopStage int, cur Value, ec *evalCt
 			}
 			ec.hasRootSlots = savedSlots
 			ec.csvCols = savedCols
+			ec.csvSlotCols = savedSlotCols
 			ec.csvHeaderIdx = savedHdr
 			return iterErr
 
 		case stageFormatTSV:
-			cur = formatRowTSV(cur, ec)
+			if isTerminal && cfg.rawOut {
+				*out = appendFormattedTSV(*out, st.expr, cur, ec)
+				*out = append(*out, '\n')
+				if emitCnt != nil {
+					*emitCnt++
+				}
+				return nil
+			}
+			cur = formatRowTSVStage(st.expr, cur, ec)
 			ec.hasRootSlots = false
 			ec.csvCols = nil
+			ec.csvSlotCols = nil
+			ec.csvHeaderIdx = nil
 			stageIdx++
 
 		case stageFormatCSV:
-			cur = formatRowCSV(cur, ec)
+			if isTerminal && cfg.rawOut {
+				*out = appendFormattedCSV(*out, st.expr, cur, ec)
+				*out = append(*out, '\n')
+				if emitCnt != nil {
+					*emitCnt++
+				}
+				return nil
+			}
+			cur = formatRowCSVStage(st.expr, cur, ec)
 			ec.hasRootSlots = false
 			ec.csvCols = nil
+			ec.csvSlotCols = nil
+			ec.csvHeaderIdx = nil
 			stageIdx++
 
 		default:
@@ -2334,10 +4394,13 @@ func (q *Query) evalStagesBounded(stageIdx, stopStage int, cur Value, ec *evalCt
 	if out != nil {
 		if cfg.rawOut {
 			*out = cur.AppendRaw(*out)
-		} else {
+			*out = append(*out, '\n')
+		} else if cfg.compact {
 			*out = cur.AppendJSON(*out)
+			*out = append(*out, '\n')
+		} else {
+			*out = appendPrettyJSONLine(*out, cur)
 		}
-		*out = append(*out, '\n')
 		if emitCnt != nil {
 			*emitCnt++
 		}
@@ -2345,121 +4408,224 @@ func (q *Query) evalStagesBounded(stageIdx, stopStage int, cur Value, ec *evalCt
 	return nil
 }
 
-func formatRowTSV(cur Value, ec *evalCtx) Value {
-	var tmp [256]byte
-	buf := tmp[:0]
-	first := true
-	appendCell := func(v Value) {
-		if !first {
-			buf = append(buf, '\t')
-		}
-		first = false
-		switch v.kind {
-		case KindMissing, KindNull:
-		case KindString:
-			var sTmp [128]byte
-			b, ok := v.StringBytes(sTmp[:0])
+func appendTSVCell(dst []byte, v Value) []byte {
+	switch v.kind {
+	case KindMissing, KindNull:
+		return dst
+	case KindString:
+		b := v.raw
+		var sTmp [128]byte
+		if v.hasEsc {
+			var ok bool
+			b, ok = v.StringBytes(sTmp[:0])
 			if !ok {
 				b = v.raw
 			}
-			for _, c := range b {
-				switch c {
-				case '\t':
-					buf = append(buf, '\\', 't')
-				case '\n':
-					buf = append(buf, '\\', 'n')
-				case '\r':
-					buf = append(buf, '\\', 'r')
-				case '\\':
-					buf = append(buf, '\\', '\\')
-				default:
-					buf = append(buf, c)
-				}
-			}
-		default:
-			buf = v.AppendJSON(buf)
 		}
+		start := 0
+		for i := 0; i < len(b); i++ {
+			c := b[i]
+			if c != '\t' && c != '\n' && c != '\r' && c != '\\' {
+				continue
+			}
+			if i > start {
+				dst = append(dst, b[start:i]...)
+			}
+			switch c {
+			case '\t':
+				dst = append(dst, '\\', 't')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\\':
+				dst = append(dst, '\\', '\\')
+			}
+			start = i + 1
+		}
+		if start < len(b) {
+			dst = append(dst, b[start:]...)
+		}
+		return dst
+	default:
+		return v.AppendJSON(dst)
+	}
+}
+
+func appendFormattedTSV(dst []byte, fusedArr *exprNode, cur Value, ec *evalCtx) []byte {
+	if fusedArr != nil {
+		for i, el := range fusedArr.arr {
+			if i > 0 {
+				dst = append(dst, '\t')
+			}
+			dst = appendTSVCell(dst, evalNode(el, cur, ec))
+		}
+		return dst
 	}
 	if cur.kind == KindArray {
+		first := true
 		ForEachArrayElem(cur.raw, func(v Value) bool {
-			appendCell(v)
+			if !first {
+				dst = append(dst, '\t')
+			}
+			first = false
+			dst = appendTSVCell(dst, v)
 			return true
 		})
-	} else {
-		appendCell(cur)
+		return dst
 	}
+	return appendTSVCell(dst, cur)
+}
+
+func formatRowTSVStage(fusedArr *exprNode, cur Value, ec *evalCtx) Value {
+	var tmp [256]byte
+	buf := appendFormattedTSV(tmp[:0], fusedArr, cur, ec)
 	return SyntheticStringValue(ec.allocScratch(buf))
 }
 
-func formatRowCSV(cur Value, ec *evalCtx) Value {
-	var tmp [256]byte
-	buf := tmp[:0]
-	first := true
-	appendCell := func(v Value) {
-		if !first {
-			buf = append(buf, ',')
-		}
-		first = false
-		switch v.kind {
-		case KindMissing, KindNull:
-		case KindString:
-			var sTmp [128]byte
-			b, ok := v.StringBytes(sTmp[:0])
+func appendCSVCell(dst []byte, v Value) []byte {
+	switch v.kind {
+	case KindMissing, KindNull:
+		return dst
+	case KindString:
+		b := v.raw
+		var sTmp [128]byte
+		if v.hasEsc {
+			var ok bool
+			b, ok = v.StringBytes(sTmp[:0])
 			if !ok {
 				b = v.raw
 			}
-			buf = append(buf, '"')
-			for _, c := range b {
-				if c == '"' {
-					buf = append(buf, '"', '"')
-				} else {
-					buf = append(buf, c)
-				}
-			}
-			buf = append(buf, '"')
-		default:
-			buf = v.AppendJSON(buf)
 		}
+		dst = append(dst, '"')
+		if bytes.IndexByte(b, '"') < 0 {
+			dst = append(dst, b...)
+			return append(dst, '"')
+		}
+		start := 0
+		for i := 0; i < len(b); i++ {
+			if b[i] == '"' {
+				if i > start {
+					dst = append(dst, b[start:i]...)
+				}
+				dst = append(dst, '"', '"')
+				start = i + 1
+			}
+		}
+		if start < len(b) {
+			dst = append(dst, b[start:]...)
+		}
+		return append(dst, '"')
+	default:
+		return v.AppendJSON(dst)
+	}
+}
+
+func appendFormattedCSV(dst []byte, fusedArr *exprNode, cur Value, ec *evalCtx) []byte {
+	if fusedArr != nil {
+		for i, el := range fusedArr.arr {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendCSVCell(dst, evalNode(el, cur, ec))
+		}
+		return dst
 	}
 	if cur.kind == KindArray {
+		first := true
 		ForEachArrayElem(cur.raw, func(v Value) bool {
-			appendCell(v)
+			if !first {
+				dst = append(dst, ',')
+			}
+			first = false
+			dst = appendCSVCell(dst, v)
 			return true
 		})
-	} else {
-		appendCell(cur)
+		return dst
 	}
+	return appendCSVCell(dst, cur)
+}
+
+func formatRowCSVStage(fusedArr *exprNode, cur Value, ec *evalCtx) Value {
+	var tmp [256]byte
+	buf := appendFormattedCSV(tmp[:0], fusedArr, cur, ec)
 	return SyntheticStringValue(ec.allocScratch(buf))
 }
 
-// --- Lock-Free Per-Shard Aggregation & Unbiased Multi-Shard Reservoir Quantile Reducer ---
+// --- O(workers) Aggregations, Zero-Copy Group Tables, Vitter Algorithm L & 32B sortEntry ---
 
 type aggAcc struct {
-	count    int64
-	numCount int64
-	sum      float64
-	minVal   float64
-	maxVal   float64
-	hasVal   bool
-	minRaw   Value
-	maxRaw   Value
-	hasRaw   bool
-	samples  []float64
-	rngState uint64
+	count     int64
+	numCount  int64
+	skipCount int64
+	sum       float64
+	minVal    float64
+	maxVal    float64
+	skipW     float64
+	rngState  uint64
+	samples   []float64
+	minRaw    Value
+	maxRaw    Value
+	hasVal    bool
+	hasRaw    bool
+	sorted    bool
 }
 
-func nextSplitMix64(state *uint64, limit uint64) uint64 {
+func nextSplitMix64Raw(state *uint64) uint64 {
 	*state += 0x9e3779b97f4a7c15
 	z := *state
 	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
 	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-	z = z ^ (z >> 31)
-	return z % limit
+	return z ^ (z >> 31)
 }
 
-func (a *aggAcc) addSample(v float64, memLimit int64, sharedMem *atomic.Int64) error {
+func nextSplitMix64(state *uint64, limit uint64) uint64 {
+	return nextSplitMix64Raw(state) % limit
+}
+
+// uniformOpen01 returns a uniform random float64 strictly in (0, 1).
+func uniformOpen01(state *uint64) float64 {
+	z := nextSplitMix64Raw(state)
+	return float64(((z>>12)<<1)|1) * (1.0 / (1 << 53))
+}
+
+func (a *aggAcc) initVitterL() {
+	a.skipW = math.Exp(math.Log(uniformOpen01(&a.rngState)) / float64(maxExactQuantile))
+	a.drawVitterSkip()
+}
+
+func (a *aggAcc) advanceVitterL() {
+	a.skipW *= math.Exp(math.Log(uniformOpen01(&a.rngState)) / float64(maxExactQuantile))
+	a.drawVitterSkip()
+}
+
+func (a *aggAcc) drawVitterSkip() {
+	denom := math.Log1p(-a.skipW)
+	if denom >= 0 {
+		a.skipCount = math.MaxInt64 / 2
+		return
+	}
+	s := math.Floor(math.Log(uniformOpen01(&a.rngState)) / denom)
+	if s <= 0 {
+		a.skipCount = 0
+	} else if s >= 1e15 {
+		a.skipCount = math.MaxInt64 / 2
+	} else {
+		a.skipCount = int64(s)
+	}
+}
+
+func (a *aggAcc) addSample(v float64, initCap int, memLimit int64, sharedMem *atomic.Int64) error {
 	a.numCount++
 	if len(a.samples) < maxExactQuantile {
+		if a.samples == nil && initCap > 0 && (memLimit <= 0 || memLimit >= 4<<20) {
+			a.samples = make([]float64, 0, initCap)
+			if memLimit > 0 && sharedMem != nil {
+				if sharedMem.Add(int64(initCap*8)) > memLimit {
+					return ErrLimitExceeded
+				}
+			}
+		}
 		oldCap := cap(a.samples)
 		a.samples = append(a.samples, v)
 		if newCap := cap(a.samples); newCap > oldCap && memLimit > 0 && sharedMem != nil {
@@ -2467,12 +4633,18 @@ func (a *aggAcc) addSample(v float64, memLimit int64, sharedMem *atomic.Int64) e
 				return ErrLimitExceeded
 			}
 		}
+		if len(a.samples) == maxExactQuantile {
+			a.initVitterL()
+		}
 		return nil
 	}
-	j := nextSplitMix64(&a.rngState, uint64(a.numCount))
-	if j < maxExactQuantile {
-		a.samples[j] = v
+	if a.skipCount > 0 {
+		a.skipCount--
+		return nil
 	}
+	idx := nextSplitMix64Raw(&a.rngState) & (maxExactQuantile - 1)
+	a.samples[idx] = v
+	a.advanceVitterL()
 	return nil
 }
 
@@ -2509,8 +4681,6 @@ func (a *aggAcc) mergeScalarFrom(other *aggAcc, op aggOp) {
 	}
 }
 
-// mergeQuantileMulti performs an unbiased multi-shard weighted Fisher-Yates reservoir merge
-// across all shards so arrival order within individual shards never biases multi-core quantiles!
 func mergeQuantileMulti(shards []*aggAcc) aggAcc {
 	var total int64
 	var totalLen int
@@ -2526,6 +4696,12 @@ func mergeQuantileMulti(shards []*aggAcc) aggAcc {
 		return out
 	}
 	if total <= maxExactQuantile {
+		for _, s := range shards {
+			if s != nil && len(s.samples) == totalLen {
+				out.samples = s.samples
+				return out
+			}
+		}
 		out.samples = make([]float64, 0, totalLen)
 		for _, s := range shards {
 			if s != nil {
@@ -2535,7 +4711,6 @@ func mergeQuantileMulti(shards []*aggAcc) aggAcc {
 		return out
 	}
 
-	// Uniformly shuffle each shard's samples via Fisher-Yates and draw proportionally to shard.numCount!
 	rng := uint64(0x2545f4914f6cdd1d)
 	type weightedShard struct {
 		samples []float64
@@ -2548,7 +4723,6 @@ func mergeQuantileMulti(shards []*aggAcc) aggAcc {
 		if s == nil || len(s.samples) == 0 {
 			continue
 		}
-		// Partial Fisher-Yates shuffle on s.samples:
 		exact := float64(maxExactQuantile) * float64(s.numCount) / float64(total)
 		take := min(len(s.samples), int(math.Floor(exact)))
 		ws = append(ws, weightedShard{
@@ -2558,7 +4732,6 @@ func mergeQuantileMulti(shards []*aggAcc) aggAcc {
 		})
 		takenSum += take
 	}
-	// Distribute remaining slots by largest fractional remainder:
 	for takenSum < maxExactQuantile {
 		best := -1
 		bestRem := -1.0
@@ -2580,7 +4753,6 @@ func mergeQuantileMulti(shards []*aggAcc) aggAcc {
 	for i := range ws {
 		smp := ws[i].samples
 		k := ws[i].take
-		// Partial Fisher-Yates shuffle of first k elements from smp:
 		for j := 0; j < k; j++ {
 			pick := j + int(nextSplitMix64(&rng, uint64(len(smp)-j)))
 			smp[j], smp[pick] = smp[pick], smp[j]
@@ -2590,7 +4762,103 @@ func mergeQuantileMulti(shards []*aggAcc) aggAcc {
 	return out
 }
 
-func (a *aggAcc) result(spec aggFieldSpec, groupKey Value) Value {
+// selectQuantilePair finds order statistics s[lo] and s[hi] (0 <= lo <= hi < len(s), hi <= lo+1)
+// in O(N) time using 3-way median-of-3 quickselect instead of a full O(N log N) sort.
+func selectQuantilePair(s []float64, lo, hi int) (float64, float64) {
+	left, right := 0, len(s)-1
+	steps := 0
+	for left < right {
+		if steps++; steps > 64 {
+			slices.Sort(s)
+			return s[lo], s[hi]
+		}
+		mid := left + (right-left)>>1
+		if s[mid] < s[left] {
+			s[left], s[mid] = s[mid], s[left]
+		}
+		if s[right] < s[left] {
+			s[left], s[right] = s[right], s[left]
+		}
+		if s[right] < s[mid] {
+			s[mid], s[right] = s[right], s[mid]
+		}
+		pivot := s[mid]
+
+		// 3-way Dutch National Flag partition: [left..lt-1] < pivot, [lt..gt] == pivot, [gt+1..right] > pivot
+		lt, i, gt := left, left, right
+		for i <= gt {
+			v := s[i]
+			if v < pivot {
+				s[lt], s[i] = v, s[lt]
+				lt++
+				i++
+			} else if v > pivot {
+				s[i], s[gt] = s[gt], v
+				gt--
+			} else {
+				i++
+			}
+		}
+		if lo < lt {
+			right = lt - 1
+		} else if lo > gt {
+			left = gt + 1
+		} else {
+			vLo := s[lo]
+			if hi <= gt {
+				return vLo, vLo
+			}
+			// By loop invariant, if hi == right+1 then s[right+1] is already min(s[right+1:]);
+			// otherwise hi <= right and s[hi] is min(s[hi : right+1]).
+			if hi > right {
+				return vLo, s[hi]
+			}
+			minHi := s[hi]
+			for k := hi + 1; k <= right; k++ {
+				if s[k] < minHi {
+					minHi = s[k]
+				}
+			}
+			return vLo, minHi
+		}
+	}
+	vLo := s[lo]
+	if hi == lo {
+		return vLo, vLo
+	}
+	return vLo, s[hi]
+}
+
+func (a *aggAcc) quantileValue(q float64) Value {
+	n := len(a.samples)
+	if n == 0 {
+		return NullValue()
+	}
+	if n == 1 {
+		return FloatValue(a.samples[0])
+	}
+	pos := q * float64(n-1)
+	lo := int(math.Floor(pos))
+	hi := int(math.Ceil(pos))
+	if hi >= n {
+		hi = lo
+	}
+	if a.sorted {
+		if lo == hi {
+			return FloatValue(a.samples[lo])
+		}
+		frac := pos - float64(lo)
+		return FloatValue(a.samples[lo]*(1-frac) + a.samples[hi]*frac)
+	}
+	vLo, vHi := selectQuantilePair(a.samples, lo, hi)
+	if lo == hi {
+		return FloatValue(vLo)
+	}
+	frac := pos - float64(lo)
+	return FloatValue(vLo*(1-frac) + vHi*frac)
+}
+
+func (a *aggAcc) result(spec aggFieldSpec, allAccs []aggAcc, groupKey Value) Value {
 	switch spec.op {
 	case aggGroupKey:
 		return groupKey
@@ -2620,65 +4888,177 @@ func (a *aggAcc) result(spec aggFieldSpec, groupKey Value) Value {
 		}
 		return NullValue()
 	case aggQuantile:
-		if len(a.samples) == 0 {
-			return NullValue()
+		if spec.quantileLeader >= 0 {
+			return allAccs[spec.quantileLeader].quantileValue(spec.quantile)
 		}
-		slices.Sort(a.samples)
-		if len(a.samples) == 1 {
-			return FloatValue(a.samples[0])
-		}
-		pos := spec.quantile * float64(len(a.samples)-1)
-		lo := int(math.Floor(pos))
-		hi := int(math.Ceil(pos))
-		if lo == hi || hi >= len(a.samples) {
-			return FloatValue(a.samples[lo])
-		}
-		frac := pos - float64(lo)
-		return FloatValue(a.samples[lo]*(1-frac) + a.samples[hi]*frac)
+		return a.quantileValue(spec.quantile)
 	default:
 		return NullValue()
 	}
 }
 
+type groupKeyKind uint8
+
+const (
+	gkNull groupKeyKind = iota
+	gkBool
+	gkNum
+	gkStr
+	gkOther
+)
+
 type groupBucket struct {
-	keyVal Value
-	accs   []aggAcc
+	kind    groupKeyKind
+	numBits uint64
+	strKey  []byte
+	keyVal  Value
+	accs    []aggAcc
 }
 
-type sortedItem struct {
-	val      Value
-	key      Value
-	shardIdx int
-	seqIdx   int
+type strGroupSlot struct {
+	hash     uint64
+	keyBytes []byte
+	bktIdx   int32
+}
+
+type numGroupSlot struct {
+	bits        uint64
+	bktIdxPlus1 int32
+}
+
+func hashGroupBytes64(b []byte) uint64 {
+	n := len(b)
+	seed := uint64(n) ^ 0xa0761d6478bd642f
+	var a, x uint64
+	switch {
+	case n >= 8:
+		a = binary.LittleEndian.Uint64(b[:8])
+		x = binary.LittleEndian.Uint64(b[n-8:])
+		if n > 16 {
+			for i := 8; i+8 <= n-8; i += 8 {
+				seed ^= binary.LittleEndian.Uint64(b[i:])
+				hi, lo := bits.Mul64(seed, 0xe7037ed1a0b428db)
+				seed = hi ^ lo
+			}
+		}
+	case n >= 4:
+		a = uint64(binary.LittleEndian.Uint32(b[:4]))
+		x = uint64(binary.LittleEndian.Uint32(b[n-4:]))
+	case n > 0:
+		a = (uint64(b[0]) << 16) | (uint64(b[n>>1]) << 8) | uint64(b[n-1])
+	}
+	hi, lo := bits.Mul64(a^seed, x^0xe7037ed1a0b428db)
+	h := hi ^ lo
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
+func hashUint64Key(u uint64) uint64 {
+	u ^= u >> 30
+	u *= 0xbf58476d1ce4e5b9
+	u ^= u >> 27
+	u *= 0x94d049bb133111eb
+	return u ^ (u >> 31)
+}
+
+// 32-byte pointer-free (noscan) pre-decoded sort / reverse / limit entry.
+const (
+	sortRankNull uint32 = iota
+	sortRankBool
+	sortRankNum
+	sortRankStr
+	sortRankArr
+	sortRankObj
+)
+
+const (
+	metaArenaMask    uint32 = 0xFFFF
+	metaRankShift           = 16
+	metaValKindShift        = 19
+	metaValFlagBit   uint32 = 1 << 22
+	metaValCompact   uint32 = 1 << 23
+	metaKeyBigInt    uint32 = 1 << 24
+	metaKeyHasTail   uint32 = 1 << 25
+	metaKeyLenShift         = 26
+)
+
+type sortEntry struct {
+	orderKey uint64 // 8B: order-preserving IEEE-754 key or 8-byte big-endian string/JSON prefix
+	tieKey   uint64 // 8B: (uint64(shardIdx) << 32) | uint64(seqIdx)
+	valOff   uint32 // 4B: byte offset in arenas[arenaID]
+	valLen   uint32 // 4B: byte length of value
+	keyOff   uint32 // 4B: byte offset of key tail or exact int64 in arenas[arenaID]
+	meta     uint32 // 4B: packed arenaID, sortRank, valKind, flags, and short key length
+}
+
+type shardRun struct {
+	shardIdx int64
+	start    int
+	end      int
 }
 
 type workerAgg struct {
 	st        *stage
-	shardIdx  int
+	workerID  int
+	shardIdx  int64
 	seqNext   int
 	maxMemory int64
 	sharedMem *atomic.Int64
-	single    []aggAcc
-	groups    map[string]*groupBucket
-	collected []sortedItem
+
+	// stageAgg
+	single []aggAcc
+
+	// stageGroupBy: typed zero-copy open-addressed tables + flat accArena
+	buckets     []groupBucket
+	accArena    []aggAcc
+	nullBktIdx  int32
+	boolBktIdx  [2]int32
+	strSlots    []strGroupSlot
+	strCount    int
+	numSlots    []numGroupSlot
+	numCount    int
+	otherGroups map[string]int32
+
+	// stageSortBy / stageReverse / stageLimit: 32B noscan entries + pointer-free byte slabs
+	entries []sortEntry
+	arenas  [][]byte
+	runs    []shardRun
 }
 
-func newWorkerAgg(st *stage, shardIdx int, maxMem int64) *workerAgg {
+func newWorkerAgg(st *stage, workerID int, maxMem int64) *workerAgg {
 	wa := &workerAgg{
-		st:        st,
-		shardIdx:  shardIdx,
-		maxMemory: maxMem,
+		st:         st,
+		workerID:   workerID,
+		shardIdx:   int64(workerID),
+		maxMemory:  maxMem,
+		nullBktIdx: -1,
+		boolBktIdx: [2]int32{-1, -1},
 	}
 	switch st.kind {
 	case stageAgg:
 		wa.single = make([]aggAcc, len(st.aggSpecs))
 		for i := range wa.single {
-			wa.single[i].rngState = uint64(shardIdx*131+i+1) * 0x517cc1b727220a95
+			wa.single[i].rngState = uint64(workerID*131+i+1) * 0x517cc1b727220a95
 		}
-	case stageGroupBy:
-		wa.groups = make(map[string]*groupBucket, 64)
 	}
 	return wa
+}
+
+func (wa *workerAgg) beginShard(shardIdx int64) {
+	if wa.st.kind == stageReverse && len(wa.runs) > 0 {
+		wa.runs[len(wa.runs)-1].end = len(wa.entries)
+	}
+	wa.shardIdx = shardIdx
+	wa.seqNext = 0
+	if wa.st.kind == stageReverse {
+		wa.runs = append(wa.runs, shardRun{shardIdx: shardIdx, start: len(wa.entries), end: len(wa.entries)})
+	}
+}
+
+func (wa *workerAgg) collectedCount() int {
+	return len(wa.entries)
 }
 
 func cloneValue(v Value) Value {
@@ -2693,7 +5073,6 @@ func normalizeCSVValueForClone(v Value) Value {
 		if !v.hasEsc && len(v.raw) > 0 {
 			if end, ok := scanJSONNumberEnd(v.raw, 0); ok && end == len(v.raw) {
 				if f, okF := parseFastFloat(v.raw); okF && !math.IsInf(f, 0) && !math.IsNaN(f) {
-					// Preserve exact decimal text in raw (`hasNum: false`) so >2^53 integers and `1.50` never lose precision!
 					return Value{kind: KindNumber, raw: bytes.Clone(v.raw)}
 				}
 			}
@@ -2715,141 +5094,666 @@ func (wa *workerAgg) chargeMem(delta int64) error {
 	return nil
 }
 
-func canonicalGroupKeyBytes(kv Value, scratch []byte) []byte {
-	if kv.IsNull() {
-		return append(scratch, 'N')
+func (wa *workerAgg) allocAccSlice() []aggAcc {
+	k := len(wa.st.aggSpecs)
+	if k == 0 {
+		return nil
 	}
-	if kv.kind == KindNumber {
-		if !kv.hasNum && bytes.IndexAny(kv.raw, ".eE") < 0 {
-			if iv, okI := parseFastInt(kv.raw); okI {
-				scratch = append(scratch, '#')
-				return strconv.AppendInt(scratch, iv, 10)
-			}
-		}
-		if f, okF := kv.Float64(); okF {
-			if f == 0 {
-				f = 0
-			}
-			if iv := int64(f); float64(iv) == f && f >= -9007199254740992 && f <= 9007199254740992 {
-				scratch = append(scratch, '#')
-				return strconv.AppendInt(scratch, iv, 10)
-			}
-			scratch = append(scratch, '#')
-			return strconv.AppendFloat(scratch, f, 'g', -1, 64)
-		}
-		scratch = append(scratch, 'N')
-		return append(scratch, kv.raw...)
+	if cap(wa.accArena)-len(wa.accArena) < k {
+		chunk := max(64*k, k)
+		wa.accArena = make([]aggAcc, 0, chunk)
 	}
-	if kv.kind == KindString {
+	off := len(wa.accArena)
+	wa.accArena = wa.accArena[:off+k]
+	accs := wa.accArena[off : off+k]
+	seedBase := uint64(wa.workerID*977 + len(wa.buckets) + 1)
+	for i := range accs {
+		accs[i] = aggAcc{rngState: (seedBase + uint64(i)) * 0x517cc1b727220a95}
+	}
+	return accs
+}
+
+func (wa *workerAgg) newGroupBucket(kind groupKeyKind, numBits uint64, strKey []byte, kv Value, keyBytesCharge int) (*groupBucket, int32, error) {
+	if err := wa.chargeMem(int64(128 + keyBytesCharge + len(wa.st.aggSpecs)*64)); err != nil {
+		return nil, 0, err
+	}
+	idx := int32(len(wa.buckets))
+	wa.buckets = append(wa.buckets, groupBucket{
+		kind:    kind,
+		numBits: numBits,
+		strKey:  strKey,
+		keyVal:  normalizeCSVValueForClone(kv),
+		accs:    wa.allocAccSlice(),
+	})
+	return &wa.buckets[idx], idx, nil
+}
+
+func (wa *workerAgg) lookupOrCreateStrGroup(plain []byte, kv Value) (*groupBucket, error) {
+	if len(wa.strSlots) == 0 {
+		wa.strSlots = make([]strGroupSlot, 128)
+	} else if (wa.strCount+1)*2 > len(wa.strSlots) {
+		newSlots := make([]strGroupSlot, len(wa.strSlots)*2)
+		mask := uint64(len(newSlots) - 1)
+		for i := range wa.strSlots {
+			sl := wa.strSlots[i]
+			if sl.hash == 0 {
+				continue
+			}
+			pos := sl.hash & mask
+			for newSlots[pos].hash != 0 {
+				pos = (pos + 1) & mask
+			}
+			newSlots[pos] = sl
+		}
+		wa.strSlots = newSlots
+	}
+
+	h := hashGroupBytes64(plain)
+	mask := uint64(len(wa.strSlots) - 1)
+	pos := h & mask
+	for {
+		sl := &wa.strSlots[pos]
+		if sl.hash == 0 {
+			ownedKey := bytes.Clone(plain)
+			bkt, idx, err := wa.newGroupBucket(gkStr, 0, ownedKey, kv, len(ownedKey))
+			if err != nil {
+				return nil, err
+			}
+			sl.hash = h
+			sl.keyBytes = ownedKey
+			sl.bktIdx = idx
+			wa.strCount++
+			return bkt, nil
+		}
+		if sl.hash == h && bytes.Equal(sl.keyBytes, plain) {
+			return &wa.buckets[sl.bktIdx], nil
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (wa *workerAgg) lookupOrCreateNumGroup(fBits uint64, kv Value) (*groupBucket, error) {
+	if len(wa.numSlots) == 0 {
+		wa.numSlots = make([]numGroupSlot, 128)
+	} else if (wa.numCount+1)*2 > len(wa.numSlots) {
+		newSlots := make([]numGroupSlot, len(wa.numSlots)*2)
+		mask := uint64(len(newSlots) - 1)
+		for i := range wa.numSlots {
+			sl := wa.numSlots[i]
+			if sl.bktIdxPlus1 == 0 {
+				continue
+			}
+			pos := hashUint64Key(sl.bits) & mask
+			for newSlots[pos].bktIdxPlus1 != 0 {
+				pos = (pos + 1) & mask
+			}
+			newSlots[pos] = sl
+		}
+		wa.numSlots = newSlots
+	}
+
+	mask := uint64(len(wa.numSlots) - 1)
+	pos := hashUint64Key(fBits) & mask
+	for {
+		sl := &wa.numSlots[pos]
+		if sl.bktIdxPlus1 == 0 {
+			bkt, idx, err := wa.newGroupBucket(gkNum, fBits, nil, kv, 8)
+			if err != nil {
+				return nil, err
+			}
+			sl.bits = fBits
+			sl.bktIdxPlus1 = idx + 1
+			wa.numCount++
+			return bkt, nil
+		}
+		if sl.bits == fBits {
+			return &wa.buckets[sl.bktIdxPlus1-1], nil
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (wa *workerAgg) lookupOrCreateOtherGroup(key []byte, kv Value) (*groupBucket, error) {
+	if wa.otherGroups == nil {
+		wa.otherGroups = make(map[string]int32, 16)
+	}
+	if idx, ok := wa.otherGroups[string(key)]; ok {
+		return &wa.buckets[idx], nil
+	}
+	owned := bytes.Clone(key)
+	bkt, idx, err := wa.newGroupBucket(gkOther, 0, owned, kv, len(owned))
+	if err != nil {
+		return nil, err
+	}
+	wa.otherGroups[string(owned)] = idx
+	return bkt, nil
+}
+
+func (wa *workerAgg) resolveGroupBucket(kv Value) (*groupBucket, error) {
+	switch kv.kind {
+	case KindString:
+		if !kv.hasEsc {
+			return wa.lookupOrCreateStrGroup(kv.raw, kv)
+		}
 		var sBuf [128]byte
 		b, ok := kv.StringBytes(sBuf[:0])
 		if !ok {
 			b = kv.raw
 		}
-		scratch = append(scratch, 'S')
-		return append(scratch, b...)
+		return wa.lookupOrCreateStrGroup(b, kv)
+
+	case KindNumber:
+		if !kv.hasNum && len(kv.raw) >= 16 {
+			if iv, okI := parsePureInt64(kv.raw); okI && (iv > 9007199254740992 || iv < -9007199254740992) {
+				var iBuf [32]byte
+				kb := append(iBuf[:0], '#')
+				kb = strconv.AppendInt(kb, iv, 10)
+				return wa.lookupOrCreateOtherGroup(kb, kv)
+			}
+		}
+		if f, okF := kv.Float64(); okF {
+			return wa.lookupOrCreateNumGroup(math.Float64bits(f+0.0), kv)
+		}
+		var nBuf [64]byte
+		kb := append(nBuf[:0], 'N')
+		kb = append(kb, kv.raw...)
+		return wa.lookupOrCreateOtherGroup(kb, kv)
+
+	case KindMissing, KindNull:
+		if wa.nullBktIdx >= 0 {
+			return &wa.buckets[wa.nullBktIdx], nil
+		}
+		bkt, idx, err := wa.newGroupBucket(gkNull, 0, nil, NullValue(), 1)
+		if err != nil {
+			return nil, err
+		}
+		wa.nullBktIdx = idx
+		return bkt, nil
+
+	case KindBool:
+		bi := 0
+		if kv.boolVal {
+			bi = 1
+		}
+		if wa.boolBktIdx[bi] >= 0 {
+			return &wa.buckets[wa.boolBktIdx[bi]], nil
+		}
+		bkt, idx, err := wa.newGroupBucket(gkBool, uint64(bi), nil, kv, 1)
+		if err != nil {
+			return nil, err
+		}
+		wa.boolBktIdx[bi] = idx
+		return bkt, nil
+
+	default:
+		var cBuf [128]byte
+		kb := append(cBuf[:0], byte('0'+kv.kind))
+		kb = kv.AppendJSON(kb)
+		return wa.lookupOrCreateOtherGroup(kb, kv)
 	}
-	scratch = append(scratch, byte('0'+kv.kind))
-	return kv.AppendJSON(scratch)
+}
+
+func (wa *workerAgg) currentSlabID() uint32 {
+	if len(wa.arenas) == 0 {
+		return 0
+	}
+	return uint32(len(wa.arenas) - 1)
+}
+
+func (wa *workerAgg) ensureArenaRoom(need int) uint32 {
+	if len(wa.arenas) == 0 {
+		initCap := max(64<<10, need*2)
+		if wa.maxMemory > 0 {
+			initCap = int(min(int64(initCap), max(int64(max(16, need)), wa.maxMemory/4)))
+		}
+		wa.arenas = [][]byte{make([]byte, 0, initCap)}
+		return 0
+	}
+	last := len(wa.arenas) - 1
+	if need > 0 && uint64(len(wa.arenas[last]))+uint64(need) > math.MaxUint32 {
+		wa.arenas = append(wa.arenas, make([]byte, 0, max(64<<10, need)))
+		last = len(wa.arenas) - 1
+	}
+	return uint32(last)
+}
+
+func (wa *workerAgg) arenaAppend(b []byte) (slabID uint32, off, length uint32) {
+	if len(b) == 0 {
+		return wa.currentSlabID(), 0, 0
+	}
+	sid := wa.ensureArenaRoom(len(b))
+	cur := wa.arenas[sid]
+	start := uint32(len(cur))
+	cur = append(cur, b...)
+	wa.arenas[sid] = cur
+	return sid, start, uint32(len(b))
+}
+
+func (wa *workerAgg) packArenaValue(v Value) (slabID, valOff, valLen, valMeta uint32) {
+	if v.kind == KindString && v.isCSV {
+		if !v.hasEsc && len(v.raw) > 0 {
+			if end, ok := scanJSONNumberEnd(v.raw, 0); ok && end == len(v.raw) {
+				if f, okF := parseFastFloat(v.raw); okF && !math.IsInf(f, 0) && !math.IsNaN(f) {
+					sid, off, ln := wa.arenaAppend(v.raw)
+					return sid, off, ln, uint32(KindNumber) << metaValKindShift
+				}
+			}
+		}
+		plain := v.raw
+		var sTmp [128]byte
+		if v.hasEsc {
+			plain, _ = v.StringBytes(sTmp[:0])
+		}
+		sid, off, ln := wa.arenaAppend(plain)
+		return sid, off, ln, uint32(KindString) << metaValKindShift
+	}
+
+	switch v.kind {
+	case KindMissing, KindNull:
+		return wa.currentSlabID(), 0, 0, uint32(KindNull) << metaValKindShift
+	case KindBool:
+		m := uint32(KindBool) << metaValKindShift
+		if v.boolVal {
+			m |= metaValFlagBit
+		}
+		return wa.currentSlabID(), 0, 0, m
+	case KindNumber:
+		if len(v.raw) > 0 && !v.hasNum {
+			sid, off, ln := wa.arenaAppend(v.raw)
+			return sid, off, ln, uint32(KindNumber) << metaValKindShift
+		}
+		var nTmp [32]byte
+		nb := v.AppendJSON(nTmp[:0])
+		if bytes.Equal(nb, []byte("null")) {
+			return wa.currentSlabID(), 0, 0, uint32(KindNull) << metaValKindShift
+		}
+		sid, off, ln := wa.arenaAppend(nb)
+		return sid, off, ln, uint32(KindNumber) << metaValKindShift
+	case KindString:
+		sid, off, ln := wa.arenaAppend(v.raw)
+		m := uint32(KindString) << metaValKindShift
+		if v.hasEsc {
+			m |= metaValFlagBit
+		}
+		return sid, off, ln, m
+	default:
+		sid, off, ln := wa.arenaAppend(v.raw)
+		m := uint32(v.kind) << metaValKindShift
+		if v.isCompact {
+			m |= metaValCompact
+		}
+		return sid, off, ln, m
+	}
+}
+
+func unpackArenaValue(e sortEntry, arenas [][]byte) Value {
+	vk := Kind((e.meta >> metaValKindShift) & 7)
+	switch vk {
+	case KindMissing, KindNull:
+		return NullValue()
+	case KindBool:
+		return BoolValue((e.meta & metaValFlagBit) != 0)
+	case KindNumber:
+		slab := arenas[e.meta&metaArenaMask]
+		return Value{kind: KindNumber, raw: slab[e.valOff : e.valOff+e.valLen]}
+	case KindString:
+		var raw []byte
+		if e.valLen > 0 {
+			slab := arenas[e.meta&metaArenaMask]
+			raw = slab[e.valOff : e.valOff+e.valLen]
+		}
+		return Value{kind: KindString, raw: raw, hasEsc: (e.meta & metaValFlagBit) != 0}
+	default:
+		var raw []byte
+		if e.valLen > 0 {
+			slab := arenas[e.meta&metaArenaMask]
+			raw = slab[e.valOff : e.valOff+e.valLen]
+		}
+		return Value{kind: vk, raw: raw, isCompact: (e.meta & metaValCompact) != 0}
+	}
+}
+
+func float64OrderKey(f float64) uint64 {
+	if f == 0 {
+		f = 0
+	}
+	u := math.Float64bits(f)
+	if (u & (1 << 63)) != 0 {
+		return ^u
+	}
+	return u ^ (1 << 63)
+}
+
+func orderKeyToFloat64(k uint64) float64 {
+	if (k & (1 << 63)) != 0 {
+		return math.Float64frombits(k ^ (1 << 63))
+	}
+	return math.Float64frombits(^k)
+}
+
+func packBigEndianPrefix8(b []byte) uint64 {
+	if len(b) >= 8 {
+		return binary.BigEndian.Uint64(b[:8])
+	}
+	var buf [8]byte
+	copy(buf[:], b)
+	return binary.BigEndian.Uint64(buf[:])
+}
+
+func (wa *workerAgg) encodeBytesSortKey(b []byte, rank, valSlab uint32) (orderKey uint64, keyOff, keyMeta uint32) {
+	orderKey = packBigEndianPrefix8(b)
+	keyMeta = rank << metaRankShift
+	if len(b) <= 8 {
+		keyMeta |= uint32(len(b)) << metaKeyLenShift
+		return orderKey, 0, keyMeta
+	}
+	// Caller pre-reserved 4+len(tail) bytes in wa.arenas[valSlab] before packing val!
+	tail := b[8:]
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(len(tail)))
+	cur := wa.arenas[valSlab]
+	keyOff = uint32(len(cur))
+	cur = append(cur, hdr[:]...)
+	cur = append(cur, tail...)
+	wa.arenas[valSlab] = cur
+	return orderKey, keyOff, keyMeta | metaKeyHasTail | valSlab
+}
+
+func (wa *workerAgg) buildSortEntry(cur, kv Value) sortEntry {
+	tie := (uint64(uint32(wa.shardIdx)) << 32) | uint64(uint32(wa.seqNext))
+	wa.seqNext++
+
+	// Pre-format key bytes before slab rollover check so val and key always share the exact same arena slab ID.
+	var keyBytes []byte
+	var keyRank uint32
+	var numKey float64
+	var hasNumKey bool
+	var bigIntVal int64
+	var hasBigInt bool
+	var sTmp [128]byte
+	var jTmp [128]byte
+
+	prepareNumberKey := func(raw []byte, f float64) {
+		hasNumKey = true
+		numKey = f
+		if len(raw) >= 16 {
+			if iv, okI := parsePureInt64(raw); okI && (iv > 9007199254740992 || iv < -9007199254740992) {
+				hasBigInt = true
+				bigIntVal = iv
+				numKey = float64(iv)
+			}
+		}
+	}
+
+	switch kv.kind {
+	case KindMissing, KindNull:
+		keyRank = sortRankNull
+	case KindBool:
+		keyRank = sortRankBool
+	case KindNumber:
+		if f, okF := kv.Float64(); okF {
+			var raw []byte
+			if !kv.hasNum {
+				raw = kv.raw
+			}
+			prepareNumberKey(raw, f)
+		} else {
+			keyRank = sortRankNull
+		}
+	case KindString:
+		if kv.isCSV && !kv.hasEsc && len(kv.raw) > 0 {
+			if end, ok := scanJSONNumberEnd(kv.raw, 0); ok && end == len(kv.raw) {
+				if f, okF := parseFastFloat(kv.raw); okF && !math.IsInf(f, 0) && !math.IsNaN(f) {
+					prepareNumberKey(kv.raw, f)
+					break
+				}
+			}
+		}
+		keyBytes = kv.raw
+		if kv.hasEsc {
+			keyBytes, _ = kv.StringBytes(sTmp[:0])
+		}
+		keyRank = sortRankStr
+	case KindArray:
+		keyBytes = kv.AppendJSON(jTmp[:0])
+		keyRank = sortRankArr
+	default:
+		keyBytes = kv.AppendJSON(jTmp[:0])
+		keyRank = sortRankObj
+	}
+
+	keyArenaNeed := 0
+	if hasBigInt {
+		keyArenaNeed = 8
+	} else if len(keyBytes) > 8 {
+		keyArenaNeed = 4 + (len(keyBytes) - 8)
+	}
+	valArenaBound := len(cur.raw) + 32
+	if keyArenaNeed > 0 || len(wa.arenas) > 0 {
+		wa.ensureArenaRoom(valArenaBound + keyArenaNeed)
+	}
+
+	valSlab, valOff, valLen, valMeta := wa.packArenaValue(cur)
+
+	var orderKey uint64
+	var keyOff, keyMeta uint32
+	if hasNumKey {
+		orderKey = float64OrderKey(numKey)
+		if hasBigInt {
+			var ib [8]byte
+			binary.LittleEndian.PutUint64(ib[:], uint64(bigIntVal))
+			curS := wa.arenas[valSlab]
+			keyOff = uint32(len(curS))
+			wa.arenas[valSlab] = append(curS, ib[:]...)
+			keyMeta = (sortRankNum << metaRankShift) | metaKeyBigInt
+		} else {
+			keyMeta = sortRankNum << metaRankShift
+		}
+	} else if keyRank == sortRankBool {
+		if kv.boolVal {
+			orderKey = 1
+		}
+		keyMeta = sortRankBool << metaRankShift
+	} else if keyRank == sortRankNull {
+		keyMeta = sortRankNull << metaRankShift
+	} else {
+		orderKey, keyOff, keyMeta = wa.encodeBytesSortKey(keyBytes, keyRank, valSlab)
+	}
+
+	return sortEntry{
+		orderKey: orderKey,
+		tieKey:   tie,
+		valOff:   valOff,
+		valLen:   valLen,
+		keyOff:   keyOff,
+		meta:     (valSlab & metaArenaMask) | valMeta | (keyMeta &^ metaArenaMask),
+	}
+}
+
+func compareSortEntrySlow(a, b sortEntry, arenas [][]byte) int {
+	rank := (a.meta >> metaRankShift) & 7
+	if rank == sortRankNum {
+		var ia, ib int64
+		if (a.meta & metaKeyBigInt) != 0 {
+			slabA := arenas[a.meta&metaArenaMask]
+			ia = int64(binary.LittleEndian.Uint64(slabA[a.keyOff : a.keyOff+8]))
+		} else {
+			fa := orderKeyToFloat64(a.orderKey)
+			if fa >= 9223372036854775808.0 {
+				return 1
+			}
+			ia = int64(fa)
+		}
+		if (b.meta & metaKeyBigInt) != 0 {
+			slabB := arenas[b.meta&metaArenaMask]
+			ib = int64(binary.LittleEndian.Uint64(slabB[b.keyOff : b.keyOff+8]))
+		} else {
+			fb := orderKeyToFloat64(b.orderKey)
+			if fb >= 9223372036854775808.0 {
+				return -1
+			}
+			ib = int64(fb)
+		}
+		return cmp.Compare(ia, ib)
+	}
+
+	aHasTail := (a.meta & metaKeyHasTail) != 0
+	bHasTail := (b.meta & metaKeyHasTail) != 0
+	aLen8 := aHasTail || ((a.meta>>metaKeyLenShift)&15) == 8
+	bLen8 := bHasTail || ((b.meta>>metaKeyLenShift)&15) == 8
+	if !aLen8 || !bLen8 {
+		la := (a.meta >> metaKeyLenShift) & 15
+		lb := (b.meta >> metaKeyLenShift) & 15
+		if aLen8 {
+			la = 9
+		}
+		if bLen8 {
+			lb = 9
+		}
+		return cmp.Compare(la, lb)
+	}
+	var tailA, tailB []byte
+	if aHasTail {
+		slabA := arenas[a.meta&metaArenaMask]
+		tLen := binary.LittleEndian.Uint32(slabA[a.keyOff : a.keyOff+4])
+		tailA = slabA[a.keyOff+4 : a.keyOff+4+tLen]
+	}
+	if bHasTail {
+		slabB := arenas[b.meta&metaArenaMask]
+		tLen := binary.LittleEndian.Uint32(slabB[b.keyOff : b.keyOff+4])
+		tailB = slabB[b.keyOff+4 : b.keyOff+4+tLen]
+	}
+	return bytes.Compare(tailA, tailB)
 }
 
 func (wa *workerAgg) add(cur Value, ec *evalCtx) error {
 	switch wa.st.kind {
 	case stageAgg:
-		return wa.updateAccs(wa.single, cur, ec)
+		return wa.updateAccs(wa.single, 8192, cur, ec)
 
 	case stageGroupBy:
 		kv := evalNode(wa.st.expr, cur, ec)
-		var keyScratch [128]byte
-		keyBytes := canonicalGroupKeyBytes(kv, keyScratch[:0])
-		bkt, exists := wa.groups[string(keyBytes)]
-		if !exists {
-			clonedKV := normalizeCSVValueForClone(kv)
-			if err := wa.chargeMem(int64(128 + len(keyBytes) + len(wa.st.aggSpecs)*64)); err != nil {
-				return err
-			}
-			bkt = &groupBucket{
-				keyVal: clonedKV,
-				accs:   make([]aggAcc, len(wa.st.aggSpecs)),
-			}
-			for i := range bkt.accs {
-				bkt.accs[i].rngState = uint64(wa.shardIdx*977+len(wa.groups)+i+1) * 0x517cc1b727220a95
-			}
-			wa.groups[string(keyBytes)] = bkt
+		bkt, err := wa.resolveGroupBucket(kv)
+		if err != nil {
+			return err
 		}
-		return wa.updateAccs(bkt.accs, cur, ec)
+		return wa.updateAccs(bkt.accs, 64, cur, ec)
 
 	case stageSortBy:
 		kv := evalNode(wa.st.expr, cur, ec)
-		if err := wa.chargeMem(int64(64 + len(cur.raw) + len(kv.raw))); err != nil {
+		if err := wa.chargeMem(int64(32 + len(cur.raw) + len(kv.raw))); err != nil {
 			return err
 		}
-		seq := wa.seqNext
-		wa.seqNext++
-		wa.collected = append(wa.collected, sortedItem{
-			val:      normalizeCSVValueForClone(cur),
-			key:      normalizeCSVValueForClone(kv),
-			shardIdx: wa.shardIdx,
-			seqIdx:   seq,
-		})
+		wa.entries = append(wa.entries, wa.buildSortEntry(cur, kv))
 
 	case stageReverse:
-		if err := wa.chargeMem(int64(48 + len(cur.raw))); err != nil {
+		if err := wa.chargeMem(int64(32 + len(cur.raw))); err != nil {
 			return err
 		}
-		seq := wa.seqNext
+		if len(wa.runs) == 0 {
+			wa.runs = append(wa.runs, shardRun{shardIdx: wa.shardIdx, start: 0})
+		}
+		tie := (uint64(uint32(wa.shardIdx)) << 32) | uint64(uint32(wa.seqNext))
 		wa.seqNext++
-		wa.collected = append(wa.collected, sortedItem{
-			val:      normalizeCSVValueForClone(cur),
-			shardIdx: wa.shardIdx,
-			seqIdx:   seq,
+		valSlab, valOff, valLen, valMeta := wa.packArenaValue(cur)
+		wa.entries = append(wa.entries, sortEntry{
+			tieKey: tie,
+			valOff: valOff,
+			valLen: valLen,
+			meta:   (valSlab & metaArenaMask) | valMeta,
 		})
+		wa.runs[len(wa.runs)-1].end = len(wa.entries)
 
 	case stageLimit:
-		if len(wa.collected) >= wa.st.limitN {
+		if len(wa.entries) >= wa.st.limitN {
 			return nil
 		}
-		if err := wa.chargeMem(int64(48 + len(cur.raw))); err != nil {
+		if err := wa.chargeMem(int64(32 + len(cur.raw))); err != nil {
 			return err
 		}
-		seq := wa.seqNext
+		tie := (uint64(uint32(wa.shardIdx)) << 32) | uint64(uint32(wa.seqNext))
 		wa.seqNext++
-		wa.collected = append(wa.collected, sortedItem{
-			val:      normalizeCSVValueForClone(cur),
-			shardIdx: wa.shardIdx,
-			seqIdx:   seq,
+		valSlab, valOff, valLen, valMeta := wa.packArenaValue(cur)
+		wa.entries = append(wa.entries, sortEntry{
+			tieKey: tie,
+			valOff: valOff,
+			valLen: valLen,
+			meta:   (valSlab & metaArenaMask) | valMeta,
 		})
 	}
 	return nil
 }
 
-func (wa *workerAgg) updateAccs(accs []aggAcc, cur Value, ec *evalCtx) error {
-	for i, spec := range wa.st.aggSpecs {
+// updateAccs updates all accumulators in accs, deduplicating shared expression evaluations & quantile reservoirs.
+func (wa *workerAgg) updateAccs(accs []aggAcc, sampleInitCap int, cur Value, ec *evalCtx) error {
+	var stackVals [16]Value
+	var stackFloats [16]float64
+	var stackFloatState [16]uint8 // 0 = unparsed, 1 = not float, 2 = valid float
+
+	distinct := wa.st.distinctAggArgs
+	var dynVals []Value
+	var dynFloats []float64
+	var dynFloatState []uint8
+	argVals := stackVals[:0]
+	argFloats := stackFloats[:0]
+	argState := stackFloatState[:0]
+	if len(distinct) <= 16 {
+		argVals = stackVals[:len(distinct)]
+		argFloats = stackFloats[:len(distinct)]
+		argState = stackFloatState[:len(distinct)]
+		for i, expr := range distinct {
+			argVals[i] = evalNode(expr, cur, ec)
+		}
+	} else {
+		dynVals = make([]Value, len(distinct))
+		dynFloats = make([]float64, len(distinct))
+		dynFloatState = make([]uint8, len(distinct))
+		argVals = dynVals
+		argFloats = dynFloats
+		argState = dynFloatState
+		for i, expr := range distinct {
+			argVals[i] = evalNode(expr, cur, ec)
+		}
+	}
+
+	getFloat := func(g int16) (float64, bool) {
+		st := argState[g]
+		if st != 0 {
+			return argFloats[g], st == 2
+		}
+		f, ok := argVals[g].Float64()
+		if ok {
+			argFloats[g] = f
+			argState[g] = 2
+			return f, true
+		}
+		argState[g] = 1
+		return 0, false
+	}
+
+	for i := range wa.st.aggSpecs {
+		spec := &wa.st.aggSpecs[i]
 		acc := &accs[i]
 		switch spec.op {
 		case aggGroupKey:
 			continue
 		case aggCount:
-			if spec.arg == nil {
+			if spec.argGroup < 0 {
 				acc.count++
-			} else {
-				av := evalNode(spec.arg, cur, ec)
-				if !av.IsNull() {
-					acc.count++
-				}
+			} else if !argVals[spec.argGroup].IsNull() {
+				acc.count++
 			}
 		case aggSum, aggAvg:
-			av := evalNode(spec.arg, cur, ec)
-			if f, ok := av.Float64(); ok {
+			if f, ok := getFloat(spec.argGroup); ok {
 				acc.sum += f
 				acc.numCount++
 			}
 		case aggMin:
-			av := evalNode(spec.arg, cur, ec)
+			av := argVals[spec.argGroup]
 			if av.IsNull() {
 				continue
 			}
-			if f, ok := av.Float64(); ok && (av.kind == KindNumber || (av.kind == KindString && av.isCSV)) {
+			if f, ok := getFloat(spec.argGroup); ok && (av.kind == KindNumber || (av.kind == KindString && av.isCSV)) {
 				if !acc.hasVal || f < acc.minVal {
 					acc.minVal = f
 					acc.hasVal = true
@@ -2865,11 +5769,11 @@ func (wa *workerAgg) updateAccs(accs []aggAcc, cur Value, ec *evalCtx) error {
 				acc.hasRaw = true
 			}
 		case aggMax:
-			av := evalNode(spec.arg, cur, ec)
+			av := argVals[spec.argGroup]
 			if av.IsNull() {
 				continue
 			}
-			if f, ok := av.Float64(); ok && (av.kind == KindNumber || (av.kind == KindString && av.isCSV)) {
+			if f, ok := getFloat(spec.argGroup); ok && (av.kind == KindNumber || (av.kind == KindString && av.isCSV)) {
 				if !acc.hasVal || f > acc.maxVal {
 					acc.maxVal = f
 					acc.hasVal = true
@@ -2885,9 +5789,11 @@ func (wa *workerAgg) updateAccs(accs []aggAcc, cur Value, ec *evalCtx) error {
 				acc.hasRaw = true
 			}
 		case aggQuantile:
-			av := evalNode(spec.arg, cur, ec)
-			if f, ok := av.Float64(); ok {
-				if err := acc.addSample(f, wa.maxMemory, wa.sharedMem); err != nil {
+			if spec.quantileLeader >= 0 {
+				continue // shares leader's reservoir!
+			}
+			if f, ok := getFloat(spec.argGroup); ok {
+				if err := acc.addSample(f, sampleInitCap, wa.maxMemory, wa.sharedMem); err != nil {
 					return err
 				}
 			}
@@ -2896,8 +5802,82 @@ func (wa *workerAgg) updateAccs(accs []aggAcc, cur Value, ec *evalCtx) error {
 	return nil
 }
 
+type mergedGroup struct {
+	kind       groupKeyKind
+	numBits    uint64
+	strKey     []byte
+	keyVal     Value
+	workerBkts []*groupBucket
+}
+
+func collectArenasAndEntries(aggs []*workerAgg) ([]sortEntry, [][]byte) {
+	totalEntries := 0
+	totalSlabs := 0
+	for _, wa := range aggs {
+		totalEntries += len(wa.entries)
+		if len(wa.arenas) == 0 {
+			totalSlabs++
+		} else {
+			totalSlabs += len(wa.arenas)
+		}
+	}
+	all := make([]sortEntry, 0, totalEntries)
+	arenas := make([][]byte, 0, max(1, totalSlabs))
+	for _, wa := range aggs {
+		baseSlab := uint32(len(arenas))
+		if len(wa.arenas) == 0 {
+			arenas = append(arenas, nil)
+		} else {
+			arenas = append(arenas, wa.arenas...)
+		}
+		if baseSlab == 0 {
+			all = append(all, wa.entries...)
+		} else {
+			off := len(all)
+			all = append(all, wa.entries...)
+			for i := off; i < len(all); i++ {
+				localID := all[i].meta & metaArenaMask
+				all[i].meta = (all[i].meta &^ metaArenaMask) | ((baseSlab + localID) & metaArenaMask)
+			}
+		}
+	}
+	return all, arenas
+}
+
+func flushSortedEntriesDirect(entries []sortEntry, arenas [][]byte, w io.Writer, cfg *execConfig) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	bufPtr, out := getOutBuf(cfg.maxMemory)
+	defer func() { putOutBuf(bufPtr, out) }()
+	flushLim := outFlushThreshold(cfg.maxMemory)
+	for i := range entries {
+		v := unpackArenaValue(entries[i], arenas)
+		out = appendValueLine(out, v, cfg)
+		if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+			return ErrLimitExceeded
+		}
+		if len(out) >= flushLim {
+			if _, err := w.Write(out); err != nil {
+				return err
+			}
+			out = out[:0]
+		}
+	}
+	if len(out) > 0 {
+		if _, err := w.Write(out); err != nil {
+			return err
+		}
+	}
+	if cfg.stats != nil {
+		cfg.stats.RecordsEmitted += int64(len(entries))
+	}
+	return nil
+}
+
 func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *execConfig) error {
 	st := &q.stages[redIdx]
+	isTerminalReducer := redIdx == len(q.stages)-1
 	var summaryVals []Value
 
 	switch st.kind {
@@ -2905,6 +5885,9 @@ func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *e
 		merged := make([]aggAcc, len(st.aggSpecs))
 		for i, spec := range st.aggSpecs {
 			if spec.op == aggQuantile {
+				if spec.quantileLeader >= 0 {
+					continue
+				}
 				qShards := make([]*aggAcc, len(aggs))
 				for wIdx := range aggs {
 					qShards[wIdx] = &aggs[wIdx].single[i]
@@ -2917,117 +5900,161 @@ func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *e
 			}
 		}
 		if st.aggSingle != aggNone {
-			summaryVals = []Value{merged[0].result(st.aggSpecs[0], NullValue())}
+			summaryVals = []Value{merged[0].result(st.aggSpecs[0], merged, NullValue())}
 		} else {
 			summaryVals = []Value{materializeAggObject(st.aggSpecs, merged, NullValue())}
 		}
 
 	case stageGroupBy:
-		allKeys := make(map[string]Value)
-		for _, wa := range aggs {
-			for k, bkt := range wa.groups {
-				if _, ok := allKeys[k]; !ok {
-					allKeys[k] = bkt.keyVal
-				}
-			}
-		}
-		keys := make([]string, 0, len(allKeys))
-		for k := range allKeys {
-			keys = append(keys, k)
-		}
-		slices.SortFunc(keys, func(a, b string) int {
-			if c := compareValues(allKeys[a], allKeys[b]); c != 0 {
-				return c
-			}
-			return cmp.Compare(a, b)
-		})
-		summaryVals = make([]Value, 0, len(keys))
-		qShards := make([]*aggAcc, 0, len(aggs))
-		for _, k := range keys {
-			mergedAccs := make([]aggAcc, len(st.aggSpecs))
-			for i, spec := range st.aggSpecs {
-				if spec.op == aggQuantile {
-					qShards = qShards[:0]
-					for _, wa := range aggs {
-						if bkt, ok := wa.groups[k]; ok {
-							qShards = append(qShards, &bkt.accs[i])
-						}
-					}
-					mergedAccs[i] = mergeQuantileMulti(qShards)
-				} else {
-					for _, wa := range aggs {
-						if bkt, ok := wa.groups[k]; ok {
-							mergedAccs[i].mergeScalarFrom(&bkt.accs[i], spec.op)
-						}
-					}
-				}
-			}
-			summaryVals = append(summaryVals, materializeAggObject(st.aggSpecs, mergedAccs, allKeys[k]))
-		}
+		summaryVals = mergeWorkerGroups(st.aggSpecs, aggs)
 
 	case stageSortBy:
-		var all []sortedItem
-		for _, wa := range aggs {
-			all = append(all, wa.collected...)
-		}
+		all, arenas := collectArenasAndEntries(aggs)
 		desc := st.sortDesc
-		slices.SortFunc(all, func(a, b sortedItem) int {
-			c := compareValues(a.key, b.key)
-			if desc {
-				c = -c
+		slices.SortFunc(all, func(a, b sortEntry) int {
+			ra := (a.meta >> metaRankShift) & 7
+			rb := (b.meta >> metaRankShift) & 7
+			if ra != rb {
+				if desc {
+					return cmp.Compare(rb, ra)
+				}
+				return cmp.Compare(ra, rb)
 			}
-			if c != 0 {
-				return c
+			if a.orderKey != b.orderKey {
+				if desc {
+					return cmp.Compare(b.orderKey, a.orderKey)
+				}
+				return cmp.Compare(a.orderKey, b.orderKey)
 			}
-			// Deterministic input-order tie-breaker across multi-core shards!
-			if sc := cmp.Compare(a.shardIdx, b.shardIdx); sc != 0 {
-				return sc
+			if (a.meta|b.meta)&(metaKeyHasTail|metaKeyBigInt) != 0 {
+				if c := compareSortEntrySlow(a, b, arenas); c != 0 {
+					if desc {
+						return -c
+					}
+					return c
+				}
+			} else {
+				la := (a.meta >> metaKeyLenShift) & 15
+				lb := (b.meta >> metaKeyLenShift) & 15
+				if la != lb {
+					if desc {
+						return cmp.Compare(lb, la)
+					}
+					return cmp.Compare(la, lb)
+				}
 			}
-			return cmp.Compare(a.seqIdx, b.seqIdx)
+			return cmp.Compare(a.tieKey, b.tieKey)
 		})
+		if isTerminalReducer {
+			return flushSortedEntriesDirect(all, arenas, w, cfg)
+		}
 		summaryVals = make([]Value, len(all))
 		for i := range all {
-			summaryVals[i] = all[i].val
+			summaryVals[i] = unpackArenaValue(all[i], arenas)
 		}
 
 	case stageReverse:
-		var all []sortedItem
-		for _, wa := range aggs {
-			all = append(all, wa.collected...)
+		// O(N) reverse via shard-run index table (zero O(N log N) item sort)!
+		type globalRun struct {
+			shardIdx int64
+			waIdx    int
+			baseSlab uint32
+			start    int
+			end      int
 		}
-		slices.SortFunc(all, func(a, b sortedItem) int {
-			if sc := cmp.Compare(a.shardIdx, b.shardIdx); sc != 0 {
-				return sc
+		var gRuns []globalRun
+		var arenas [][]byte
+		totalItems := 0
+		for wIdx, wa := range aggs {
+			baseSlab := uint32(len(arenas))
+			if len(wa.arenas) == 0 {
+				arenas = append(arenas, nil)
+			} else {
+				arenas = append(arenas, wa.arenas...)
 			}
-			return cmp.Compare(a.seqIdx, b.seqIdx)
+			for _, rn := range wa.runs {
+				if rn.end > rn.start {
+					gRuns = append(gRuns, globalRun{
+						shardIdx: rn.shardIdx,
+						waIdx:    wIdx,
+						baseSlab: baseSlab,
+						start:    rn.start,
+						end:      rn.end,
+					})
+					totalItems += rn.end - rn.start
+				}
+			}
+		}
+		slices.SortFunc(gRuns, func(a, b globalRun) int {
+			return cmp.Compare(a.shardIdx, b.shardIdx)
 		})
-		slices.Reverse(all)
-		summaryVals = make([]Value, len(all))
-		for i := range all {
-			summaryVals[i] = all[i].val
+		if isTerminalReducer {
+			bufPtr, out := getOutBuf(cfg.maxMemory)
+			defer func() { putOutBuf(bufPtr, out) }()
+			flushLim := outFlushThreshold(cfg.maxMemory)
+			for r := len(gRuns) - 1; r >= 0; r-- {
+				rn := gRuns[r]
+				ents := aggs[rn.waIdx].entries
+				for j := rn.end - 1; j >= rn.start; j-- {
+					e := ents[j]
+					if rn.baseSlab > 0 {
+						e.meta = (e.meta &^ metaArenaMask) | ((rn.baseSlab + (e.meta & metaArenaMask)) & metaArenaMask)
+					}
+					v := unpackArenaValue(e, arenas)
+					out = appendValueLine(out, v, cfg)
+					if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+						return ErrLimitExceeded
+					}
+					if len(out) >= flushLim {
+						if _, err := w.Write(out); err != nil {
+							return err
+						}
+						out = out[:0]
+					}
+				}
+			}
+			if len(out) > 0 {
+				if _, err := w.Write(out); err != nil {
+					return err
+				}
+			}
+			if cfg.stats != nil {
+				cfg.stats.RecordsEmitted += int64(totalItems)
+			}
+			return nil
+		}
+		summaryVals = make([]Value, 0, totalItems)
+		for r := len(gRuns) - 1; r >= 0; r-- {
+			rn := gRuns[r]
+			ents := aggs[rn.waIdx].entries
+			for j := rn.end - 1; j >= rn.start; j-- {
+				e := ents[j]
+				if rn.baseSlab > 0 {
+					e.meta = (e.meta &^ metaArenaMask) | ((rn.baseSlab + (e.meta & metaArenaMask)) & metaArenaMask)
+				}
+				summaryVals = append(summaryVals, unpackArenaValue(e, arenas))
+			}
 		}
 
 	case stageLimit:
-		var all []sortedItem
-		for _, wa := range aggs {
-			all = append(all, wa.collected...)
+		all, arenas := collectArenasAndEntries(aggs)
+		if len(aggs) > 1 {
+			slices.SortFunc(all, func(a, b sortEntry) int {
+				return cmp.Compare(a.tieKey, b.tieKey)
+			})
 		}
-		slices.SortFunc(all, func(a, b sortedItem) int {
-			if sc := cmp.Compare(a.shardIdx, b.shardIdx); sc != 0 {
-				return sc
-			}
-			return cmp.Compare(a.seqIdx, b.seqIdx)
-		})
 		if st.limitN < len(all) {
 			all = all[:st.limitN]
 		}
+		if isTerminalReducer {
+			return flushSortedEntriesDirect(all, arenas, w, cfg)
+		}
 		summaryVals = make([]Value, len(all))
 		for i := range all {
-			summaryVals[i] = all[i].val
+			summaryVals[i] = unpackArenaValue(all[i], arenas)
 		}
 	}
 
-	// Execute ALL remaining post-reducer stages uniformly (including .[], reverse, limit, group_by, agg)!
 	curVals := summaryVals
 	var ec evalCtx
 	for idx := redIdx + 1; idx < len(q.stages); idx++ {
@@ -3037,24 +6064,49 @@ func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *e
 		pst := &q.stages[idx]
 		switch pst.kind {
 		case stageSortBy:
-			items := make([]sortedItem, len(curVals))
-			for i, v := range curVals {
+			postAgg := newWorkerAgg(pst, 0, 0)
+			for _, v := range curVals {
 				ec.scratch = ec.scratch[:0]
-				items[i] = sortedItem{val: v, key: cloneValue(evalNode(pst.expr, v, &ec)), seqIdx: i}
+				_ = postAgg.add(v, &ec)
 			}
+			all, arenas := collectArenasAndEntries([]*workerAgg{postAgg})
 			desc := pst.sortDesc
-			slices.SortFunc(items, func(a, b sortedItem) int {
-				c := compareValues(a.key, b.key)
-				if desc {
-					c = -c
+			slices.SortFunc(all, func(a, b sortEntry) int {
+				ra := (a.meta >> metaRankShift) & 7
+				rb := (b.meta >> metaRankShift) & 7
+				if ra != rb {
+					if desc {
+						return cmp.Compare(rb, ra)
+					}
+					return cmp.Compare(ra, rb)
 				}
-				if c != 0 {
-					return c
+				if a.orderKey != b.orderKey {
+					if desc {
+						return cmp.Compare(b.orderKey, a.orderKey)
+					}
+					return cmp.Compare(a.orderKey, b.orderKey)
 				}
-				return cmp.Compare(a.seqIdx, b.seqIdx)
+				if (a.meta|b.meta)&(metaKeyHasTail|metaKeyBigInt) != 0 {
+					if c := compareSortEntrySlow(a, b, arenas); c != 0 {
+						if desc {
+							return -c
+						}
+						return c
+					}
+				} else {
+					la := (a.meta >> metaKeyLenShift) & 15
+					lb := (b.meta >> metaKeyLenShift) & 15
+					if la != lb {
+						if desc {
+							return cmp.Compare(lb, la)
+						}
+						return cmp.Compare(la, lb)
+					}
+				}
+				return cmp.Compare(a.tieKey, b.tieKey)
 			})
-			for i := range items {
-				curVals[i] = items[i].val
+			for i := range all {
+				curVals[i] = unpackArenaValue(all[i], arenas)
 			}
 
 		case stageReverse:
@@ -3086,7 +6138,7 @@ func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *e
 			nxt := curVals[:0]
 			for _, v := range curVals {
 				ec.scratch = ec.scratch[:0]
-				if evalNode(pst.expr, v, &ec).Truthy() {
+				if evalBool(pst.expr, v, &ec) {
 					nxt = append(nxt, v)
 				}
 			}
@@ -3101,13 +6153,13 @@ func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *e
 		case stageFormatTSV:
 			for i, v := range curVals {
 				ec.scratch = ec.scratch[:0]
-				curVals[i] = cloneValue(formatRowTSV(v, &ec))
+				curVals[i] = cloneValue(formatRowTSVStage(pst.expr, v, &ec))
 			}
 
 		case stageFormatCSV:
 			for i, v := range curVals {
 				ec.scratch = ec.scratch[:0]
-				curVals[i] = cloneValue(formatRowCSV(v, &ec))
+				curVals[i] = cloneValue(formatRowCSVStage(pst.expr, v, &ec))
 			}
 
 		case stageGroupBy, stageAgg:
@@ -3124,39 +6176,243 @@ func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *e
 		}
 	}
 
-	var out []byte
+	bufPtr, out := getOutBuf(cfg.maxMemory)
+	defer func() { putOutBuf(bufPtr, out) }()
+	flushLim := outFlushThreshold(cfg.maxMemory)
 	for _, v := range curVals {
-		if cfg.rawOut {
-			out = v.AppendRaw(out)
-		} else {
-			out = v.AppendJSON(out)
+		out = appendValueLine(out, v, cfg)
+		if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
+			return ErrLimitExceeded
 		}
-		out = append(out, '\n')
+		if len(out) >= flushLim {
+			if _, err := w.Write(out); err != nil {
+				return err
+			}
+			out = out[:0]
+		}
+	}
+	if len(out) > 0 {
+		if _, err := w.Write(out); err != nil {
+			return err
+		}
 	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsEmitted += int64(len(curVals))
 	}
-	if len(out) > 0 {
-		_, err := w.Write(out)
-		return err
-	}
 	return nil
 }
 
-func materializeAggObject(specs []aggFieldSpec, accs []aggAcc, groupKey Value) Value {
-	var buf []byte
-	buf = append(buf, '{')
-	for i, sp := range specs {
-		if i > 0 {
-			buf = append(buf, ',')
+func mergeWorkerGroups(specs []aggFieldSpec, aggs []*workerAgg) []Value {
+	if len(aggs) == 1 {
+		bkts := aggs[0].buckets
+		if len(bkts) == 0 {
+			return nil
 		}
-		buf = appendQuotedJSONString(buf, []byte(sp.outKey))
-		buf = append(buf, ':')
-		rv := accs[i].result(sp, groupKey)
+		order := make([]int, len(bkts))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(i, j int) int {
+			return compareGroupOrder(bkts[i].kind, bkts[i].numBits, bkts[i].strKey, bkts[i].keyVal,
+				bkts[j].kind, bkts[j].numBits, bkts[j].strKey, bkts[j].keyVal)
+		})
+		out := make([]Value, len(order))
+		for idx, bIdx := range order {
+			out[idx] = materializeAggObject(specs, bkts[bIdx].accs, bkts[bIdx].keyVal)
+		}
+		return out
+	}
+
+	var groups []mergedGroup
+	nullIdx := -1
+	boolIdx := [2]int{-1, -1}
+	var numSlots []numGroupSlot
+	numCount := 0
+	var strSlots []strGroupSlot
+	strCount := 0
+	var otherMap map[string]int
+
+	for _, wa := range aggs {
+		for bi := range wa.buckets {
+			bkt := &wa.buckets[bi]
+			switch bkt.kind {
+			case gkNull:
+				if nullIdx < 0 {
+					nullIdx = len(groups)
+					groups = append(groups, mergedGroup{kind: gkNull, keyVal: bkt.keyVal})
+				}
+				groups[nullIdx].workerBkts = append(groups[nullIdx].workerBkts, bkt)
+
+			case gkBool:
+				bv := bkt.numBits & 1
+				if boolIdx[bv] < 0 {
+					boolIdx[bv] = len(groups)
+					groups = append(groups, mergedGroup{kind: gkBool, numBits: bv, keyVal: bkt.keyVal})
+				}
+				groups[boolIdx[bv]].workerBkts = append(groups[boolIdx[bv]].workerBkts, bkt)
+
+			case gkNum:
+				if len(numSlots) == 0 {
+					numSlots = make([]numGroupSlot, 128)
+				} else if (numCount+1)*2 > len(numSlots) {
+					ns := make([]numGroupSlot, len(numSlots)*2)
+					m := uint64(len(ns) - 1)
+					for _, sl := range numSlots {
+						if sl.bktIdxPlus1 == 0 {
+							continue
+						}
+						p := hashUint64Key(sl.bits) & m
+						for ns[p].bktIdxPlus1 != 0 {
+							p = (p + 1) & m
+						}
+						ns[p] = sl
+					}
+					numSlots = ns
+				}
+				m := uint64(len(numSlots) - 1)
+				p := hashUint64Key(bkt.numBits) & m
+				for {
+					sl := &numSlots[p]
+					if sl.bktIdxPlus1 == 0 {
+						gIdx := len(groups)
+						groups = append(groups, mergedGroup{kind: gkNum, numBits: bkt.numBits, keyVal: bkt.keyVal, workerBkts: []*groupBucket{bkt}})
+						sl.bits = bkt.numBits
+						sl.bktIdxPlus1 = int32(gIdx + 1)
+						numCount++
+						break
+					}
+					if sl.bits == bkt.numBits {
+						gIdx := int(sl.bktIdxPlus1 - 1)
+						groups[gIdx].workerBkts = append(groups[gIdx].workerBkts, bkt)
+						break
+					}
+					p = (p + 1) & m
+				}
+
+			case gkStr:
+				if len(strSlots) == 0 {
+					strSlots = make([]strGroupSlot, 128)
+				} else if (strCount+1)*2 > len(strSlots) {
+					ns := make([]strGroupSlot, len(strSlots)*2)
+					m := uint64(len(ns) - 1)
+					for _, sl := range strSlots {
+						if sl.hash == 0 {
+							continue
+						}
+						p := sl.hash & m
+						for ns[p].hash != 0 {
+							p = (p + 1) & m
+						}
+						ns[p] = sl
+					}
+					strSlots = ns
+				}
+				h := hashGroupBytes64(bkt.strKey)
+				m := uint64(len(strSlots) - 1)
+				p := h & m
+				for {
+					sl := &strSlots[p]
+					if sl.hash == 0 {
+						gIdx := len(groups)
+						groups = append(groups, mergedGroup{kind: gkStr, strKey: bkt.strKey, keyVal: bkt.keyVal, workerBkts: []*groupBucket{bkt}})
+						sl.hash = h
+						sl.keyBytes = bkt.strKey
+						sl.bktIdx = int32(gIdx)
+						strCount++
+						break
+					}
+					if sl.hash == h && bytes.Equal(sl.keyBytes, bkt.strKey) {
+						groups[sl.bktIdx].workerBkts = append(groups[sl.bktIdx].workerBkts, bkt)
+						break
+					}
+					p = (p + 1) & m
+				}
+
+			default:
+				if otherMap == nil {
+					otherMap = make(map[string]int, 16)
+				}
+				ks := string(bkt.strKey)
+				gIdx, ok := otherMap[ks]
+				if !ok {
+					gIdx = len(groups)
+					otherMap[ks] = gIdx
+					groups = append(groups, mergedGroup{kind: gkOther, strKey: bkt.strKey, keyVal: bkt.keyVal})
+				}
+				groups[gIdx].workerBkts = append(groups[gIdx].workerBkts, bkt)
+			}
+		}
+	}
+
+	if len(groups) == 0 {
+		return nil
+	}
+	slices.SortFunc(groups, func(a, b mergedGroup) int {
+		return compareGroupOrder(a.kind, a.numBits, a.strKey, a.keyVal, b.kind, b.numBits, b.strKey, b.keyVal)
+	})
+
+	summaryVals := make([]Value, len(groups))
+	qShards := make([]*aggAcc, 0, len(aggs))
+	mergedAccs := make([]aggAcc, len(specs))
+	for gi := range groups {
+		g := &groups[gi]
+		clear(mergedAccs)
+		for i, spec := range specs {
+			if spec.op == aggQuantile {
+				if spec.quantileLeader >= 0 {
+					continue
+				}
+				qShards = qShards[:0]
+				for _, wb := range g.workerBkts {
+					qShards = append(qShards, &wb.accs[i])
+				}
+				mergedAccs[i] = mergeQuantileMulti(qShards)
+			} else {
+				for _, wb := range g.workerBkts {
+					mergedAccs[i].mergeScalarFrom(&wb.accs[i], spec.op)
+				}
+			}
+		}
+		summaryVals[gi] = materializeAggObject(specs, mergedAccs, g.keyVal)
+	}
+	return summaryVals
+}
+
+func compareGroupOrder(ka groupKeyKind, na uint64, sa []byte, va Value, kb groupKeyKind, nb uint64, sb []byte, vb Value) int {
+	if c := compareValues(va, vb); c != 0 {
+		return c
+	}
+	if ka != kb {
+		return cmp.Compare(ka, kb)
+	}
+	if na != nb {
+		return cmp.Compare(na, nb)
+	}
+	return bytes.Compare(sa, sb)
+}
+
+func materializeAggObject(specs []aggFieldSpec, accs []aggAcc, groupKey Value) Value {
+	if len(specs) == 0 {
+		return compactObjectValue([]byte("{}"))
+	}
+	buf := make([]byte, 0, len(specs)*24+2)
+	for i, sp := range specs {
+		if len(sp.prefix) > 0 {
+			buf = append(buf, sp.prefix...)
+		} else {
+			if i == 0 {
+				buf = append(buf, '{')
+			} else {
+				buf = append(buf, ',')
+			}
+			buf = appendQuotedJSONString(buf, []byte(sp.outKey))
+			buf = append(buf, ':')
+		}
+		rv := accs[i].result(sp, accs, groupKey)
 		buf = rv.AppendJSON(buf)
 	}
 	buf = append(buf, '}')
-	return Value{kind: KindObject, raw: buf}
+	return compactObjectValue(buf)
 }
 
 var _ = json.Valid

@@ -42,6 +42,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		compact    = true
 		nullInput  bool
 		strict     bool
+		useMmap    bool
 		csvHeader  = true
 		showStats  bool
 		workers    = runtime.GOMAXPROCS(0)
@@ -75,11 +76,15 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			nullInput = true
 		case "--strict":
 			strict = true
+		case "--mmap":
+			useMmap = true
 		case "--csv":
 			format = zj.FormatCSV
 		case "--tsv":
 			format = zj.FormatTSV
-		case "--json", "--jsonl":
+		case "--json":
+			format = zj.FormatJSON
+		case "--jsonl":
 			format = zj.FormatJSONL
 		case "--no-header":
 			csvHeader = false
@@ -119,7 +124,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				workers = v
 				continue
 			}
-			// Handle short combined flags like `-rc`
 			if len(a) > 2 && a[0] == '-' && a[1] != '-' {
 				okCombined := true
 				for _, ch := range a[1:] {
@@ -201,7 +205,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				addStats(&totalStats, &st)
 				continue
 			}
-			if err := execOneFile(q, path, bw, opts, maxMem); err != nil {
+			if err := execOneFile(q, path, bw, opts, maxMem, useMmap); err != nil {
 				_ = bw.Flush()
 				return reportErr(stderr, err)
 			}
@@ -259,7 +263,9 @@ func execInterruptibleReader(ctx context.Context, r io.Reader, q *zj.Query, bw *
 	}()
 	select {
 	case err := <-errCh:
-		_ = lw.closeAndFlush()
+		if ferr := lw.closeAndFlush(); err == nil {
+			err = ferr
+		}
 		return err
 	case <-ctx.Done():
 		_ = lw.closeAndFlush()
@@ -267,7 +273,7 @@ func execInterruptibleReader(ctx context.Context, r io.Reader, q *zj.Query, bw *
 	}
 }
 
-func execOneFile(q *zj.Query, path string, w io.Writer, opts []zj.Option, maxMem int64) error {
+func execOneFile(q *zj.Query, path string, w io.Writer, opts []zj.Option, maxMem int64, useMmap bool) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -280,20 +286,14 @@ func execOneFile(q *zj.Query, path string, w io.Writer, opts []zj.Option, maxMem
 		if sz == 0 {
 			return q.ExecuteBytes(nil, w, opts...)
 		}
-		if maxMem == 0 || sz <= maxMem {
+		if useMmap && (maxMem == 0 || sz <= maxMem) {
 			if mapped, unmap, ok := tryMmapFile(f, sz); ok {
 				defer unmap()
 				mOpts := append(slicesClone(opts), zj.WithFaultSafe(true))
 				return q.ExecuteBytes(mapped, w, mOpts...)
 			}
-			if sz < mmapThreshold {
-				buf := make([]byte, sz)
-				n, rerr := io.ReadFull(f, buf)
-				if rerr == nil || errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-					return q.ExecuteBytes(buf[:n], w, opts...)
-				}
-			}
 		}
+		return q.ExecuteReaderAt(f, sz, w, opts...)
 	}
 	return q.ExecuteStream(f, w, opts...)
 }
@@ -358,6 +358,7 @@ Flags:
       --tsv              Parse input as TSV (header row enabled by default)
       --no-header        Treat row 1 of CSV/TSV as data ($1, $2, ...)
       --strict           Fail on malformed JSON records instead of skipping
+      --mmap             Use read-only memory mapping for large files (>= 8 MiB)
   -j, --jobs N           Worker goroutines (default GOMAXPROCS)
       --max-memory SIZE  Memory ceiling (e.g. 128M, 1G)
       --stats            Print throughput summary to stderr
