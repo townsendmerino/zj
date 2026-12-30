@@ -190,12 +190,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			var st zj.Stats
 			fFmt := format
 			if fFmt == zj.FormatAuto {
-				lower := strings.ToLower(path)
-				if strings.HasSuffix(lower, ".csv") {
-					fFmt = zj.FormatCSV
-				} else if strings.HasSuffix(lower, ".tsv") {
-					fFmt = zj.FormatTSV
-				}
+				fFmt = inferFileFormat(path)
 			}
 			opts := append(slicesClone(baseOpts), zj.WithFormat(fFmt), zj.WithStats(&st))
 			if path == "-" {
@@ -296,6 +291,20 @@ func execOneFile(q *zj.Query, path string, w io.Writer, opts []zj.Option, maxMem
 		return q.ExecuteReaderAt(f, sz, w, opts...)
 	}
 	return q.ExecuteStream(f, w, opts...)
+}
+
+func inferFileFormat(path string) zj.Format {
+	lower := strings.ToLower(path)
+	switch {
+	case strings.HasSuffix(lower, ".csv"):
+		return zj.FormatCSV
+	case strings.HasSuffix(lower, ".tsv"):
+		return zj.FormatTSV
+	case strings.HasSuffix(lower, ".jsonl"), strings.HasSuffix(lower, ".ndjson"):
+		return zj.FormatJSONL
+	default:
+		return zj.FormatAuto
+	}
 }
 
 func addStats(dst, src *zj.Stats) {

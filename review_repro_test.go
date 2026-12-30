@@ -13,8 +13,10 @@ package zj_test
 import (
 	"bytes"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/townsendmerino/zj"
@@ -60,8 +62,6 @@ func reproExecStream(t *testing.T, query string, data []byte, opts ...zj.Option)
 // either read them as JSON, which is what it does when told the format, or refuse to guess.
 // The control case, where the cut line has no comma or tab in it, passes today.
 func TestReproJSONLCutMidRecordIsNotReadAsCSV(t *testing.T) {
-	reviewRepro(t, "zj-1")
-
 	var log bytes.Buffer
 	for i := range 40 {
 		fmt.Fprintf(&log, `{"ts":%d,"route":"/r%d","status":%d,"ms":%d}`+"\n",
@@ -109,6 +109,82 @@ func TestReproJSONLCutMidRecordIsNotReadAsCSV(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRandomByteOffsetCutJSONLAutoDetect(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261230, 0x7a6a31))
+
+	var objLog, arrLog bytes.Buffer
+	for i := range 32 {
+		fmt.Fprintf(&objLog, `{"ts":%d,"msg":"item, %d\twith\ttabs","tags":["a","b,c"],"nested":{"k":%d},"status":%d}`+"\n",
+			1700000000+i, i, i*3, []int{200, 404, 500, 503}[i%4])
+		fmt.Fprintf(&arrLog, `[%d,"row, %d\ttab",{"ok":%v},%d]`+"\n",
+			i, i, i%2 == 0, 100+i)
+	}
+	corpora := []struct {
+		name  string
+		whole []byte
+		query string
+	}{
+		{"objects", objLog.Bytes(), `select(.status >= 500) | .ts`},
+		{"arrays", arrLog.Bytes(), `.[0]`},
+	}
+
+	qReaderAt := func(t *testing.T, query string, data []byte, opts ...zj.Option) (string, error) {
+		t.Helper()
+		q, err := zj.Compile(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		err = q.ExecuteReaderAt(bytes.NewReader(data), int64(len(data)), &out, opts...)
+		return out.String(), err
+	}
+
+	for _, corp := range corpora {
+		// Leave at least two complete records at the tail so auto-detection has JSONL evidence after any cut.
+		lastNL := bytes.LastIndexByte(corp.whole[:len(corp.whole)-1], '\n')
+		prevNL := bytes.LastIndexByte(corp.whole[:lastNL], '\n')
+		maxCut := prevNL
+		for trial := range 120 {
+			cut := rng.IntN(maxCut)
+			slice := corp.whole[cut:]
+			if trial%5 == 0 {
+				slice = []byte(strings.ReplaceAll(string(slice), "\n", "\r\n"))
+			}
+			want, err := reproExec(t, corp.query, slice, zj.WithFormat(zj.FormatJSONL))
+			if err != nil {
+				t.Fatalf("%s trial %d cut=%d explicit JSONL: %v", corp.name, trial, cut, err)
+			}
+			for _, ep := range []struct {
+				name string
+				fn   func(*testing.T, string, []byte, ...zj.Option) (string, error)
+			}{
+				{"ExecuteBytes", reproExec},
+				{"ExecuteReaderAt", qReaderAt},
+				{"ExecuteStream", reproExecStream},
+			} {
+				got, err := ep.fn(t, corp.query, slice)
+				if err != nil {
+					t.Fatalf("%s trial %d cut=%d %s: %v", corp.name, trial, cut, ep.name, err)
+				}
+				if got != want {
+					t.Fatalf("%s trial %d cut=%d %s mismatch:\ngot:  %s\nwant: %s",
+						corp.name, trial, cut, ep.name, reproHead(got), reproHead(want))
+				}
+			}
+		}
+	}
+
+	// Verify real CSV and TSV inputs (including JSON-valued first columns) are still detected as CSV/TSV:
+	csvInput := []byte("id,name,score\n1,alice,95\n2,bob,88\n")
+	if got, err := reproExec(t, `select(.score >= 90) | .name`, csvInput); err != nil || got != "\"alice\"\n" {
+		t.Fatalf("real CSV auto-detect failed: got %q, err %v", got, err)
+	}
+	tsvWithJSONCol := []byte("payload\tstatus\n{\"a\":1}\t500\n{\"a\":2}\t200\n")
+	if got, err := reproExec(t, `select(.status == 500) | .payload`, tsvWithJSONCol); err != nil || got != "\"{\\\"a\\\":1}\"\n" {
+		t.Fatalf("real TSV with JSON first column auto-detect failed: got %q, err %v", got, err)
 	}
 }
 

@@ -1446,6 +1446,42 @@ func isLikelySingleTopArray(b []byte) bool {
 	return !ok || endV == 0
 }
 
+func followingLinesAreJSONL(rest []byte, windowTruncated bool) bool {
+	validLines := 0
+	off := 0
+	for off < len(rest) && validLines < 4 {
+		nl := bytes.IndexByte(rest[off:], '\n')
+		var line []byte
+		if nl < 0 {
+			if windowTruncated || validLines > 0 {
+				break
+			}
+			line = rest[off:]
+			off = len(rest)
+		} else {
+			line = rest[off : off+nl]
+			off += nl + 1
+		}
+		line = bytes.TrimRight(line, "\r")
+		lp := skipHorizontalWS(line, 0)
+		if lp >= len(line) {
+			continue
+		}
+		if validLines == 0 && line[lp] == '#' {
+			continue
+		}
+		if line[lp] != '{' && line[lp] != '[' {
+			return false
+		}
+		_, endV, ok := parseAt(line, lp)
+		if !ok || skipHorizontalWS(line, endV) != len(line) {
+			return false
+		}
+		validLines++
+	}
+	return validLines > 0
+}
+
 func detectFormat(data []byte, requested Format) Format {
 	if requested != FormatAuto {
 		return requested
@@ -1458,12 +1494,20 @@ func detectFormat(data []byte, requested Format) Format {
 	if c == '{' || c == '[' {
 		return FormatJSONL
 	}
-	lineEnd := bytes.IndexByte(data[pos:min(len(data), pos+4096)], '\n')
+	const maxDetectWindow = 256 << 10
+	winEnd := min(len(data), pos+maxDetectWindow)
+	lineEnd := bytes.IndexByte(data[pos:winEnd], '\n')
 	var line []byte
+	var rest []byte
+	restTruncated := false
 	if lineEnd >= 0 {
 		line = data[pos : pos+lineEnd]
+		restStart := pos + lineEnd + 1
+		restEnd := min(len(data), restStart+maxDetectWindow)
+		rest = data[restStart:restEnd]
+		restTruncated = restEnd < len(data)
 	} else {
-		line = data[pos:min(len(data), pos+4096)]
+		line = data[pos:winEnd]
 	}
 	line = bytes.TrimRight(line, "\r")
 	if c == '"' {
@@ -1472,9 +1516,15 @@ func detectFormat(data []byte, requested Format) Format {
 			nxt = skipWS(line, nxt)
 			if nxt < len(line) {
 				if line[nxt] == ',' {
+					if followingLinesAreJSONL(rest, restTruncated) {
+						return FormatJSONL
+					}
 					return FormatCSV
 				}
 				if line[nxt] == '\t' {
+					if followingLinesAreJSONL(rest, restTruncated) {
+						return FormatJSONL
+					}
 					return FormatTSV
 				}
 			}
@@ -1485,9 +1535,15 @@ func detectFormat(data []byte, requested Format) Format {
 		return FormatJSONL
 	}
 	if bytes.IndexByte(line, '\t') >= 0 {
+		if followingLinesAreJSONL(rest, restTruncated) {
+			return FormatJSONL
+		}
 		return FormatTSV
 	}
 	if bytes.IndexByte(line, ',') >= 0 {
+		if followingLinesAreJSONL(rest, restTruncated) {
+			return FormatJSONL
+		}
 		return FormatCSV
 	}
 	return FormatJSONL

@@ -35,6 +35,23 @@ func reproWrite(t *testing.T, dir, name, content string) string {
 	return path
 }
 
+func TestJSONLAndNDJSONFileExtensionsSelectJSONL(t *testing.T) {
+	dir := t.TempDir()
+	// Single truncated line with commas and no second line: only the .jsonl/.ndjson extension identifies JSONL.
+	const cutOnly = `,"/r0","status":200,"ms":10}` + "\n"
+	for _, ext := range []string{".jsonl", ".ndjson", ".JSONL", ".NDJSON"} {
+		p := reproWrite(t, dir, "part"+ext, cutOnly)
+		out, stderr, code := reproCLI("", "count", p)
+		if code != 0 || out != "0\n" {
+			t.Fatalf("zj count %s = %q (code=%d, stderr=%q), want \"0\\n\"", filepath.Base(p), out, code, stderr)
+		}
+		_, _, strictCode := reproCLI("", "--strict", "count", p)
+		if strictCode == 0 {
+			t.Fatalf("zj --strict count %s succeeded on truncated JSONL, want non-zero", filepath.Base(p))
+		}
+	}
+}
+
 // zj-3. `zj QUERY a.jsonl b.jsonl` runs the whole query once per file and prints the results
 // one after the other. For a plain filter that changes nothing. For count, sum, group_by,
 // sort_by and limit it prints one answer per file with no file name, where jq treats all the
