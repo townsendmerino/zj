@@ -1,0 +1,149 @@
+package main
+
+// Reproductions of open findings from the December 2026 correctness review that show at the
+// command line. They are skipped by default; see review_repro_test.go in the repository root
+// for how to run them and what to do with one once its finding is fixed.
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func reviewRepro(t *testing.T, finding string) {
+	t.Helper()
+	if os.Getenv("ZJ_REVIEW_REPRO") == "" {
+		t.Skipf("reproduces open review finding %s; set ZJ_REVIEW_REPRO=1 to run it", finding)
+	}
+}
+
+// reproCLI runs the command in-process and returns what it wrote and its exit status.
+func reproCLI(stdin string, args ...string) (stdout, stderr string, code int) {
+	var out, errBuf bytes.Buffer
+	code = run(args, strings.NewReader(stdin), &out, &errBuf)
+	return out.String(), errBuf.String(), code
+}
+
+func reproWrite(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// zj-3. `zj QUERY a.jsonl b.jsonl` runs the whole query once per file and prints the results
+// one after the other. For a plain filter that changes nothing. For count, sum, group_by,
+// sort_by and limit it prints one answer per file with no file name, where jq treats all the
+// files as one stream. A glob over daily logs prints one table per day, and the output reads
+// like a single table with some keys repeated.
+//
+// Several files should give what the same bytes give on standard input. The `.ms` filter is
+// the control and passes today.
+func TestReproReducersTreatSeveralFilesAsOneStream(t *testing.T) {
+	reviewRepro(t, "zj-3")
+
+	dir := t.TempDir()
+	monday := `{"r":"/a","ms":1}` + "\n" + `{"r":"/b","ms":5}` + "\n"
+	tuesday := `{"r":"/a","ms":2}` + "\n" + `{"r":"/a","ms":10}` + "\n"
+	mon := reproWrite(t, dir, "mon.jsonl", monday)
+	tue := reproWrite(t, dir, "tue.jsonl", tuesday)
+
+	queries := []string{
+		`count`,
+		`sum(.ms)`,
+		`group_by(.r) | {r: .key, n: count, s: sum(.ms)}`,
+		`sort_by(.ms) | .ms`,
+		`rsort_by(.ms) | limit(1) | .ms`,
+		`limit(3) | .ms`,
+		`.ms`, // control
+	}
+	for _, query := range queries {
+		fromFiles, stderr, code := reproCLI("", query, mon, tue)
+		if code != 0 {
+			t.Fatalf("zj %q mon.jsonl tue.jsonl: exit %d, %s", query, code, stderr)
+		}
+		fromStdin, stderr, code := reproCLI(monday+tuesday, query)
+		if code != 0 {
+			t.Fatalf("zj %q on standard input: exit %d, %s", query, code, stderr)
+		}
+		if fromFiles != fromStdin {
+			t.Errorf("zj %q:\n  two files:             %q\n  the same bytes on stdin: %q", query, fromFiles, fromStdin)
+		}
+	}
+}
+
+// zj-4. A record that fails to parse is skipped by default. The run says nothing about it:
+// standard error is empty, the exit status is 0, and --stats counts only the records that
+// parsed. Here two of four records hold NaN or Infinity, which Python's json.dumps writes by
+// default and jq accepts; `zj count` prints 2 and `jq -s length` prints 4.
+//
+// A run that skipped records should say how many, on standard error or in its exit status,
+// and --stats should account for them. The second check accepts any wording that uses one of
+// the words skipped, malformed, invalid or dropped.
+func TestReproSkippedRecordsAreReported(t *testing.T) {
+	reviewRepro(t, "zj-4")
+
+	path := reproWrite(t, t.TempDir(), "train.jsonl",
+		`{"step":1,"loss":0.5}`+"\n"+
+			`{"step":2,"loss":NaN}`+"\n"+
+			`{"step":3,"loss":0.25}`+"\n"+
+			`{"step":4,"loss":Infinity}`+"\n")
+
+	out, stderr, code := reproCLI("", "count", path)
+	if out != "2\n" {
+		t.Fatalf("zj count = %q (exit %d, %s), want 2: the test expects two of the four records to be skipped", out, code, stderr)
+	}
+	if code == 0 && stderr == "" {
+		t.Errorf("zj count printed 2 for a four-record file, with exit status 0 and nothing on standard error about the two it skipped")
+	}
+
+	_, stderr, _ = reproCLI("", "--stats", "count", path)
+	lower := strings.ToLower(stderr)
+	mentioned := false
+	for _, word := range []string{"skip", "malformed", "invalid", "dropped"} {
+		mentioned = mentioned || strings.Contains(lower, word)
+	}
+	if !mentioned {
+		t.Errorf("--stats does not account for the two skipped records: %q", strings.TrimSpace(stderr))
+	}
+}
+
+// zj-6. A query that starts with a minus sign is taken for a flag: `zj '-.a'` stops with
+// "unknown flag", where jq prints -1. The same query after `--` works today (the control).
+// An argument that is not a known flag and is where the query belongs should be the query.
+func TestReproQueryStartingWithMinusIsNotTakenForAFlag(t *testing.T) {
+	reviewRepro(t, "zj-6")
+
+	const input = `{"a":1}` + "\n"
+	if out, stderr, code := reproCLI(input, "--", "-.a"); out != "-1\n" || code != 0 {
+		t.Fatalf("control: zj -- '-.a' = %q, exit %d, %s; want -1", out, code, stderr)
+	}
+	if out, stderr, code := reproCLI(input, "-.a"); out != "-1\n" || code != 0 {
+		t.Errorf("zj '-.a' = %q, exit %d, %s; want -1 as with `zj -- '-.a'`", out, code, strings.TrimSpace(stderr))
+	}
+}
+
+// zj-6. Errors that come from the package already start with "zj: ", and the command adds
+// its own prefix in front, so the user sees "zj: zj: syntax error: ...".
+func TestReproErrorMessagesCarryThePrefixOnce(t *testing.T) {
+	reviewRepro(t, "zj-6")
+
+	path := reproWrite(t, t.TempDir(), "in.jsonl", `{"a":1}`+"\n"+`{"a":NaN}`+"\n")
+	for _, args := range [][]string{
+		{".a |"},                          // a query that does not parse
+		{"--strict", ".a", path},          // a malformed record under --strict
+		{"--max-memory", "1", ".a", path}, // the memory limit
+	} {
+		_, stderr, code := reproCLI("", args...)
+		if code == 0 {
+			t.Fatalf("zj %q: exit 0, want an error", args)
+		}
+		if strings.Contains(stderr, "zj: zj:") {
+			t.Errorf("zj %q: %s", args, strings.TrimSpace(stderr))
+		}
+	}
+}
