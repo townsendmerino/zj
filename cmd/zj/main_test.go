@@ -168,7 +168,7 @@ func TestCLIFlagsModesAndErrorCodes(t *testing.T) {
 	{
 		var out, errBuf bytes.Buffer
 		code := run([]string{`.v`, f1, "-", fCSV, fTSV, fEmpty}, strings.NewReader(`{"v":2}`+"\n"), &out, &errBuf)
-		if code != 0 || out.String() != "1\n2\n\"3\"\n\"4\"\n" {
+		if code != 0 || out.String() != "1\n2\n3\n4\n" {
 			t.Fatalf("multi-file + stdin got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 		}
 	}

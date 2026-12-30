@@ -792,8 +792,8 @@ func TestPostOptAuditRegressions(t *testing.T) {
 		if err := qWide.ExecuteBytes(csvBuf.Bytes(), &out, zj.WithFormat(zj.FormatCSV)); err != nil {
 			t.Fatal(err)
 		}
-		if out.String() != "[\"0\",\"65536\",\"66008\"]\n" {
-			t.Fatalf("wide CSV (>32767 cols) got %q, want [\"0\",\"65536\",\"66008\"]", out.String())
+		if out.String() != "[0,65536,66008]\n" {
+			t.Fatalf("wide CSV (>32767 cols) got %q, want [0,65536,66008]", out.String())
 		}
 	})
 

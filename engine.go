@@ -3216,6 +3216,58 @@ func validateStrictCSVRow(row []byte, delim byte) bool {
 	return st.PrevInString == 0 && validateStrictCSVCell(row[cellStart:])
 }
 
+func resolveTabularNumberSlow(v Value) Value {
+	b := v.raw
+	n := len(b)
+	c0 := b[0]
+	if n <= 15 && c0 >= '1' && c0 <= '9' {
+		mant := uint64(c0 - '0')
+		i := 1
+		for i < n && uint(b[i]-'0') <= 9 {
+			mant = mant*10 + uint64(b[i]-'0')
+			i++
+		}
+		if i == n {
+			return Value{kind: KindNumber, raw: b, num: float64(mant), hasNum: true, isCSV: true}
+		}
+		if b[i] == '.' && i+1 < n && uint(b[i+1]-'0') <= 9 {
+			i++
+			frac := 0
+			for i < n && uint(b[i]-'0') <= 9 {
+				mant = mant*10 + uint64(b[i]-'0')
+				frac++
+				i++
+			}
+			if i == n {
+				return Value{kind: KindNumber, raw: b, num: float64(mant) / pow10Table22[frac], hasNum: true, isCSV: true}
+			}
+		}
+	} else if c0 == '0' {
+		if n == 1 {
+			return Value{kind: KindNumber, raw: b, num: 0, hasNum: true, isCSV: true}
+		}
+		if b[1] != '.' && b[1] != 'e' && b[1] != 'E' {
+			return v
+		}
+	}
+	if end, ok := scanJSONNumberEnd(b, 0); ok && end == n {
+		if n <= 15 {
+			if f, okF := parseFastFloat(b); okF {
+				return Value{kind: KindNumber, raw: b, num: f, hasNum: true, isCSV: true}
+			}
+		}
+		return Value{kind: KindNumber, raw: b}
+	}
+	return v
+}
+
+func resolveTabularCell(v Value) Value {
+	if !v.hasEsc && len(v.raw) > 0 && (uint(v.raw[0]-'0') <= 9 || v.raw[0] == '-') {
+		return resolveTabularNumberSlow(v)
+	}
+	return v
+}
+
 func makeCSVCellValue(raw []byte) Value {
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 		inner := raw[1 : len(raw)-1]
@@ -3465,12 +3517,9 @@ func (q *Query) evalOneTabularRow(cols []Value, headerMap map[string]int, header
 }
 
 func appendCSVAutoTypedJSON(dst []byte, c Value) []byte {
-	if !c.hasEsc && len(c.raw) > 0 {
-		if end, ok := scanJSONNumberEnd(c.raw, 0); ok && end == len(c.raw) {
-			if f, okF := parseFastFloat(c.raw); okF && !math.IsInf(f, 0) && !math.IsNaN(f) {
-				return append(dst, c.raw...)
-			}
-		}
+	c = resolveTabularCell(c)
+	if c.kind == KindNumber {
+		return append(dst, c.raw...)
 	}
 	plain := c.raw
 	var tmp [128]byte
@@ -5226,15 +5275,11 @@ func cloneValue(v Value) Value {
 
 func normalizeCSVValueForClone(v Value) Value {
 	if v.kind == KindString && v.isCSV {
-		if !v.hasEsc && len(v.raw) > 0 {
-			if end, ok := scanJSONNumberEnd(v.raw, 0); ok && end == len(v.raw) {
-				if f, okF := parseFastFloat(v.raw); okF && !math.IsInf(f, 0) && !math.IsNaN(f) {
-					return Value{kind: KindNumber, raw: bytes.Clone(v.raw)}
-				}
-			}
-		}
+		plain := v.raw
 		var sTmp [128]byte
-		plain, _ := v.StringBytes(sTmp[:0])
+		if v.hasEsc {
+			plain, _ = v.StringBytes(sTmp[:0])
+		}
 		return SyntheticStringValue(bytes.Clone(plain))
 	}
 	return cloneValue(v)
@@ -5548,14 +5593,6 @@ func (wa *workerAgg) arenaAppend(b []byte) (slabID uint32, off, length uint32) {
 
 func (wa *workerAgg) packArenaValue(v Value) (slabID, valOff, valLen, valMeta uint32) {
 	if v.kind == KindString && v.isCSV {
-		if !v.hasEsc && len(v.raw) > 0 {
-			if end, ok := scanJSONNumberEnd(v.raw, 0); ok && end == len(v.raw) {
-				if f, okF := parseFastFloat(v.raw); okF && !math.IsInf(f, 0) && !math.IsNaN(f) {
-					sid, off, ln := wa.arenaAppend(v.raw)
-					return sid, off, ln, uint32(KindNumber) << metaValKindShift
-				}
-			}
-		}
 		plain := v.raw
 		var sTmp [128]byte
 		if v.hasEsc {
@@ -5575,7 +5612,7 @@ func (wa *workerAgg) packArenaValue(v Value) (slabID, valOff, valLen, valMeta ui
 		}
 		return wa.currentSlabID(), 0, 0, m
 	case KindNumber:
-		if len(v.raw) > 0 && !v.hasNum {
+		if len(v.raw) > 0 && (!v.hasNum || v.isCSV) {
 			sid, off, ln := wa.arenaAppend(v.raw)
 			return sid, off, ln, uint32(KindNumber) << metaValKindShift
 		}
@@ -5728,14 +5765,6 @@ func (wa *workerAgg) buildSortEntry(cur, kv Value) sortEntry {
 			keyRank = sortRankNull
 		}
 	case KindString:
-		if kv.isCSV && !kv.hasEsc && len(kv.raw) > 0 {
-			if end, ok := scanJSONNumberEnd(kv.raw, 0); ok && end == len(kv.raw) {
-				if f, okF := parseFastFloat(kv.raw); okF && !math.IsInf(f, 0) && !math.IsNaN(f) {
-					prepareNumberKey(kv.raw, f)
-					break
-				}
-			}
-		}
 		keyBytes = kv.raw
 		if kv.hasEsc {
 			keyBytes, _ = kv.StringBytes(sTmp[:0])
@@ -5994,7 +6023,7 @@ func (wa *workerAgg) updateAccs(accs []aggAcc, sampleInitCap int, cur Value, ec 
 			if av.IsNull() {
 				continue
 			}
-			if f, ok := getFloat(spec.argGroup); ok && (av.kind == KindNumber || (av.kind == KindString && av.isCSV)) {
+			if f, ok := getFloat(spec.argGroup); ok && av.kind == KindNumber {
 				if !acc.hasVal || f < acc.minVal {
 					acc.minVal = f
 					acc.hasVal = true
@@ -6014,7 +6043,7 @@ func (wa *workerAgg) updateAccs(accs []aggAcc, sampleInitCap int, cur Value, ec 
 			if av.IsNull() {
 				continue
 			}
-			if f, ok := getFloat(spec.argGroup); ok && (av.kind == KindNumber || (av.kind == KindString && av.isCSV)) {
+			if f, ok := getFloat(spec.argGroup); ok && av.kind == KindNumber {
 				if !acc.hasVal || f > acc.maxVal {
 					acc.maxVal = f
 					acc.hasVal = true

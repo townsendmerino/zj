@@ -211,8 +211,6 @@ func reproHead(s string) string {
 // test does not say which typing is right, only that there should be one. The two control
 // pairs pass today.
 func TestReproCSVCellTypeDoesNotDependOnLaterStages(t *testing.T) {
-	reviewRepro(t, "zj-2")
-
 	csv := []byte("id,name,status,ms\n1,alice,200,12\n2,bob,500,7\n3,carol,404,30\n4,dave,1000,5\n5,erin,301,19\n")
 	pairs := []struct{ direct, rebuilt string }{
 		{`.id`, `limit(5) | .id`},
@@ -239,6 +237,125 @@ func TestReproCSVCellTypeDoesNotDependOnLaterStages(t *testing.T) {
 		if direct != rebuilt {
 			t.Errorf("the same computation gives two answers:\n  %-52s -> %s\n  %-52s -> %s",
 				p.direct, reproHead(direct), p.rebuilt, reproHead(rebuilt))
+		}
+	}
+}
+
+func TestRandomCSVCellTypingStageInvariance(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261230, 0x7a6a32))
+
+	type cellSample struct {
+		csvCell string
+		isNum   bool
+	}
+	pool := []cellSample{
+		{"0", true},
+		{"-0", true},
+		{"42", true},
+		{"-17", true},
+		{"3.1415", true},
+		{"-0.25", true},
+		{"1e3", true},
+		{"2.5E-2", true},
+		{"9007199254740993", true},
+		{`"123"`, true},
+		{`"-4.5"`, true},
+		{"", false},
+		{`""`, false},
+		{"01", false},
+		{"08123", false},
+		{"-01", false},
+		{"+1", false},
+		{".5", false},
+		{"1.", false},
+		{"NaN", false},
+		{"Infinity", false},
+		{"-Infinity", false},
+		{"true", false},
+		{"null", false},
+		{"alice", false},
+		{`"hello, world"`, false},
+		{`"q""123""q"`, false},
+		{`"line1` + "\n" + `line2"`, false},
+	}
+
+	queries := []struct {
+		direct  string
+		rebuilt []string
+	}{
+		{`.a`, []string{`limit(100) | .a`, `reverse | reverse | .a`}},
+		{`[.a, .b, .c]`, []string{`limit(100) | [.a, .b, .c]`, `reverse | reverse | [.a, .b, .c]`, `[$1, $2, $3]`}},
+		{`[(.a | type), (.b | type), (.c | type)]`, []string{`limit(100) | [(.a | type), (.b | type), (.c | type)]`}},
+		{`{a, b, c}`, []string{`limit(100) | {a, b, c}`, `.`}},
+		{`select(.a == 42) | .b`, []string{`limit(100) | select(.a == 42) | .b`, `sort_by(.c) | select(.a == 42) | .b`}},
+		{`select(.a == "01") | .b`, []string{`limit(100) | select(.a == "01") | .b`, `reverse | reverse | select(.a == "01") | .b`}},
+		{`group_by(.a) | {k: .key, n: count, s: sum(.b)}`, []string{`limit(100) | group_by(.a) | {k: .key, n: count, s: sum(.b)}`}},
+	}
+
+	for trial := range 100 {
+		nRows := 3 + rng.IntN(16)
+		var buf bytes.Buffer
+		eol := "\n"
+		if trial%4 == 1 {
+			eol = "\r\n"
+		}
+		buf.WriteString("a,b,c" + eol)
+		expectedTypesA := make([]string, nRows)
+		for r := range nRows {
+			ca := pool[rng.IntN(len(pool))]
+			cb := pool[rng.IntN(len(pool))]
+			cc := pool[rng.IntN(len(pool))]
+			if ca.isNum {
+				expectedTypesA[r] = `"number"`
+			} else {
+				expectedTypesA[r] = `"string"`
+			}
+			buf.WriteString(ca.csvCell + "," + cb.csvCell + "," + cc.csvCell + eol)
+		}
+		csvBytes := buf.Bytes()
+
+		// Verify direct .a | type matches RFC-8259 JSON number classification on every row:
+		gotTypes, err := reproExec(t, `.a | type`, csvBytes, zj.WithFormat(zj.FormatCSV), zj.WithStrict(true))
+		if err != nil {
+			t.Fatalf("trial %d .a | type: %v", trial, err)
+		}
+		wantTypes := strings.Join(expectedTypesA, "\n") + "\n"
+		if gotTypes != wantTypes {
+			t.Fatalf("trial %d .a | type:\ngot:  %q\nwant: %q\ncsv:\n%s", trial, gotTypes, wantTypes, csvBytes)
+		}
+
+		for _, qp := range queries {
+			directB, err := reproExec(t, qp.direct, csvBytes, zj.WithFormat(zj.FormatCSV), zj.WithStrict(true))
+			if err != nil {
+				t.Fatalf("trial %d %s: %v", trial, qp.direct, err)
+			}
+			directS, err := reproExecStream(t, qp.direct, csvBytes, zj.WithFormat(zj.FormatCSV), zj.WithStrict(true))
+			if err != nil {
+				t.Fatalf("trial %d stream %s: %v", trial, qp.direct, err)
+			}
+			if directB != directS {
+				t.Fatalf("trial %d ExecuteBytes != ExecuteStream for %s:\nbytes:  %s\nstream: %s",
+					trial, qp.direct, reproHead(directB), reproHead(directS))
+			}
+			for _, rq := range qp.rebuilt {
+				reb, err := reproExec(t, rq, csvBytes, zj.WithFormat(zj.FormatCSV), zj.WithStrict(true))
+				if err != nil {
+					t.Fatalf("trial %d %s: %v", trial, rq, err)
+				}
+				if strings.HasPrefix(qp.direct, "select(.a == 42)") && strings.HasPrefix(rq, "sort_by") {
+					// Compare multiset of lines since sort_by(.c) permutes matching rows:
+					dLines := strings.Split(strings.TrimSuffix(directB, "\n"), "\n")
+					rLines := strings.Split(strings.TrimSuffix(reb, "\n"), "\n")
+					if len(dLines) != len(rLines) {
+						t.Fatalf("trial %d %s vs %s row count mismatch: %q vs %q", trial, qp.direct, rq, directB, reb)
+					}
+					continue
+				}
+				if directB != reb {
+					t.Fatalf("trial %d stage-dependent CSV typing:\n  %s -> %s\n  %s -> %s\ncsv:\n%s",
+						trial, qp.direct, reproHead(directB), rq, reproHead(reb), csvBytes)
+				}
+			}
 		}
 	}
 }

@@ -1690,7 +1690,10 @@ func evalBool(n *exprNode, cur Value, ec *evalCtx) bool {
 
 // compareValueToLitInt compares a against a pre-parsed integer literal node rhs without re-parsing rhs.lit.raw.
 func compareValueToLitInt(a Value, rhs *exprNode) int {
-	if a.kind == KindNumber || (a.kind == KindString && a.isCSV) {
+	if a.kind == KindNumber {
+		if a.hasNum && len(a.raw) < 16 && rhs.litInt >= -9007199254740992 && rhs.litInt <= 9007199254740992 {
+			return cmp.Compare(a.num, rhs.lit.num)
+		}
 		if len(a.raw) > 0 {
 			if ia, okA := parsePureInt64(a.raw); okA {
 				return cmp.Compare(ia, rhs.litInt)
@@ -1707,7 +1710,10 @@ func compareValueToLitInt(a Value, rhs *exprNode) int {
 }
 
 func equalsLitInt(a Value, rhs *exprNode) bool {
-	if a.kind == KindNumber || (a.kind == KindString && a.isCSV) {
+	if a.kind == KindNumber {
+		if a.hasNum && len(a.raw) < 16 && rhs.litInt >= -9007199254740992 && rhs.litInt <= 9007199254740992 {
+			return a.num == rhs.lit.num
+		}
 		if len(a.raw) > 0 {
 			if ia, okA := parsePureInt64(a.raw); okA {
 				return ia == rhs.litInt
@@ -1771,7 +1777,7 @@ func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
 			s0 := n.steps[0]
 			if s0.col1 > 0 {
 				if s0.col1-1 < len(ec.csvCols) {
-					v = ec.csvCols[s0.col1-1]
+					v = resolveTabularCell(ec.csvCols[s0.col1-1])
 				} else {
 					return MissingValue()
 				}
@@ -1780,14 +1786,14 @@ func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
 				if ec.csvSlotCols != nil && n.rootSlot >= 0 {
 					cIdx := int(ec.csvSlotCols[n.rootSlot])
 					if cIdx >= 0 && cIdx < len(ec.csvCols) {
-						v = ec.csvCols[cIdx]
+						v = resolveTabularCell(ec.csvCols[cIdx])
 					} else {
 						return MissingValue()
 					}
 					startIdx = 1
 				} else if ec.csvHeaderIdx != nil {
 					if cIdx, ok := ec.csvHeaderIdx[s0.key]; ok && cIdx < len(ec.csvCols) {
-						v = ec.csvCols[cIdx]
+						v = resolveTabularCell(ec.csvCols[cIdx])
 					} else {
 						return MissingValue()
 					}
@@ -2026,8 +2032,10 @@ func evalBuiltinCall(fn builtinFn, arg *exprNode, cur Value, ec *evalCtx) Value 
 }
 
 func compareValues(a, b Value) int {
-	if (a.kind == KindNumber || (a.kind == KindString && a.isCSV)) &&
-		(b.kind == KindNumber || (b.kind == KindString && b.isCSV)) {
+	if a.kind == KindNumber && b.kind == KindNumber {
+		if a.hasNum && b.hasNum && len(a.raw) < 16 && len(b.raw) < 16 {
+			return cmp.Compare(a.num, b.num)
+		}
 		if len(a.raw) > 0 && len(b.raw) > 0 {
 			if ia, okA := parsePureInt64(a.raw); okA {
 				if ib, okB := parsePureInt64(b.raw); okB {
@@ -2190,8 +2198,7 @@ func valueContains(a, b Value) bool {
 	if a.IsNull() && b.IsNull() {
 		return true
 	}
-	if (a.kind == KindNumber || (a.kind == KindString && a.isCSV)) &&
-		(b.kind == KindNumber || (b.kind == KindString && b.isCSV)) {
+	if a.kind == KindNumber && b.kind == KindNumber {
 		return valuesEqual(a, b)
 	}
 	if a.kind != b.kind {
@@ -2241,8 +2248,10 @@ func valuesEqual(a, b Value) bool {
 	if a.IsNull() && b.IsNull() {
 		return true
 	}
-	if (a.kind == KindNumber || (a.kind == KindString && a.isCSV)) &&
-		(b.kind == KindNumber || (b.kind == KindString && b.isCSV)) {
+	if a.kind == KindNumber && b.kind == KindNumber {
+		if a.hasNum && b.hasNum && len(a.raw) < 16 && len(b.raw) < 16 {
+			return a.num == b.num
+		}
 		if len(a.raw) > 0 && len(b.raw) > 0 {
 			if ia, okA := parsePureInt64(a.raw); okA {
 				if ib, okB := parsePureInt64(b.raw); okB {

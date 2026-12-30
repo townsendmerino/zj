@@ -146,6 +146,8 @@ zj 'group_by(.route) | {route: .key, n: count, avg_ms: avg(.ms), p99_ms: p99(.ms
 zj --csv 'select(.status >= 500) | group_by(.route) | {route: .key, n: count, sum_ms: sum(.ms)}' access.csv
 ```
 
+In CSV and TSV inputs, a cell whose text is a valid RFC 8259 JSON number (for example `42`, `-0.5`, or `1e3`, but not `08123`, `+1`, or `NaN`) is read as a number across all query stages; every other cell is a string.
+
 ---
 
 ## Benchmarks (Apple M1 Pro, 8 Cores)

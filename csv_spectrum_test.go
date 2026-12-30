@@ -159,7 +159,7 @@ func TestCSVNoHeaderJaggedStrictAndMultilineHeaders(t *testing.T) {
 	jaggedCSV := []byte("a,b,c\n1\n2,3,4,5,6\n7,8,9")
 	gotJagged := assertFourWayParity(t, "jagged_missing_final_nl", jaggedCSV, `[., $4, $5]`, zj.WithFormat(zj.FormatCSV), zj.WithStrict(true))
 	wantJagged := "[{\"a\":1,\"b\":null,\"c\":null},null,null]\n" +
-		"[{\"a\":2,\"b\":3,\"c\":4},\"5\",\"6\"]\n" +
+		"[{\"a\":2,\"b\":3,\"c\":4},5,6]\n" +
 		"[{\"a\":7,\"b\":8,\"c\":9},null,null]\n"
 	if string(gotJagged) != wantJagged {
 		t.Fatalf("jagged CSV got:\n%s\nwant:\n%s", string(gotJagged), wantJagged)
@@ -169,7 +169,7 @@ func TestCSVNoHeaderJaggedStrictAndMultilineHeaders(t *testing.T) {
 	gotHdr := assertFourWayParity(t, "dup_quoted_multiline_header", dupAndQuotedHdr,
 		`[."col,1", .dup, ."col\"2", ."multi\nhdr", $2, $5]`,
 		zj.WithFormat(zj.FormatCSV), zj.WithStrict(true))
-	if string(gotHdr) != "[\"10\",\"last\",\"v2\",\"30\",\"first\",\"last\"]\n" {
+	if string(gotHdr) != "[10,\"last\",\"v2\",30,\"first\",\"last\"]\n" {
 		t.Fatalf("quoted/multiline/dup header got %q", string(gotHdr))
 	}
 
@@ -377,28 +377,37 @@ func FuzzCSVVsEncodingCSV(f *testing.F) {
 			t.Fatalf("row count mismatch on %q: zj=%d std=%d\nzjOut=%q", clean, len(gotLines), len(stdRecs), outB.String())
 		}
 		for rIdx, rec := range stdRecs {
-			var gotArr []*string
+			var gotArr []json.RawMessage
 			if err := json.Unmarshal([]byte(gotLines[rIdx]), &gotArr); err != nil {
 				t.Fatalf("unmarshal row %d %q: %v", rIdx, gotLines[rIdx], err)
 			}
 			for c := range 4 {
 				if c < len(rec) {
-					if gotArr[c] == nil {
-						t.Fatalf("row %d col %d expected %q, got nil (input=%q)", rIdx, c, rec[c], clean)
+					if string(gotArr[c]) == "null" {
+						t.Fatalf("row %d col %d expected %q, got null (input=%q)", rIdx, c, rec[c], clean)
+					}
+					var gotStr string
+					if len(gotArr[c]) > 0 && gotArr[c][0] == '"' {
+						if err := json.Unmarshal(gotArr[c], &gotStr); err != nil {
+							t.Fatalf("unmarshal string col %d %q: %v", c, gotArr[c], err)
+						}
+					} else {
+						// Cell was typed as a JSON number: raw token spelling must match rec[c].
+						gotStr = string(gotArr[c])
 					}
 					// encoding/csv normalizes \r\n inside quoted fields to \n (whereas csv-spectrum preserves \r\n),
 					// and Go's json.Unmarshal coerces non-UTF-8 bytes to U+FFFD when decoding JSON test output:
-					normZJ := strings.ReplaceAll(*gotArr[c], "\r\n", "\n")
+					normZJ := strings.ReplaceAll(gotStr, "\r\n", "\n")
 					wantCell := rec[c]
 					if !utf8.ValidString(wantCell) {
 						jb, _ := json.Marshal(wantCell)
 						_ = json.Unmarshal(jb, &wantCell)
 					}
 					if normZJ != wantCell {
-						t.Fatalf("row %d col %d mismatch: zj=%q std=%q (input=%q)", rIdx, c, *gotArr[c], wantCell, clean)
+						t.Fatalf("row %d col %d mismatch: zj=%q std=%q (input=%q)", rIdx, c, gotStr, wantCell, clean)
 					}
-				} else if gotArr[c] != nil {
-					t.Fatalf("row %d col %d expected nil, got %q", rIdx, c, *gotArr[c])
+				} else if string(gotArr[c]) != "null" {
+					t.Fatalf("row %d col %d expected null, got %s", rIdx, c, gotArr[c])
 				}
 			}
 		}

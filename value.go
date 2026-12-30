@@ -113,12 +113,12 @@ func (v Value) Bool() (bool, bool) {
 	return false, false
 }
 
-// Float64 parses or returns the numeric value of v (including numeric CSV cells).
+// Float64 parses or returns the numeric value of v.
 func (v Value) Float64() (float64, bool) {
 	if v.hasNum {
 		return v.num, true
 	}
-	if v.kind != KindNumber && !(v.kind == KindString && v.isCSV) {
+	if v.kind != KindNumber {
 		return 0, false
 	}
 	return parseFastFloat(v.raw)
@@ -126,13 +126,13 @@ func (v Value) Float64() (float64, bool) {
 
 // Int64 parses or returns the signed 64-bit integer value of v.
 func (v Value) Int64() (int64, bool) {
-	if v.hasNum {
+	if v.kind != KindNumber {
+		return 0, false
+	}
+	if v.hasNum && !v.isCSV {
 		if v.num >= -9223372036854775808.0 && v.num < 9223372036854775808.0 {
 			return int64(v.num), true
 		}
-		return 0, false
-	}
-	if v.kind != KindNumber && !(v.kind == KindString && v.isCSV) {
 		return 0, false
 	}
 	return parseFastInt(v.raw)
@@ -188,7 +188,7 @@ func (v Value) AppendJSON(dst []byte) []byte {
 		}
 		return append(dst, "false"...)
 	case KindNumber:
-		if len(v.raw) > 0 && !v.hasNum {
+		if len(v.raw) > 0 && (!v.hasNum || v.isCSV) {
 			return append(dst, v.raw...)
 		}
 		if math.IsNaN(v.num) || math.IsInf(v.num, 0) {
