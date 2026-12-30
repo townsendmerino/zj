@@ -477,3 +477,47 @@ func TestReproParallelRunsGiveTheSameAnswer(t *testing.T) {
 		}
 	}
 }
+
+func TestPreadAggAbsorbedTailSliverReadsToEOF(t *testing.T) {
+	// Target file size 264 KiB + 65 KiB (~336,900 B): sits inside the <= 25% absorbed tail-sliver
+	// window (numChunks--) while exceeding the 8 KiB / 64 KiB pread lookahead.
+	const targetBytes = (264 << 10) + (65 << 10)
+	var jb, cb bytes.Buffer
+	cb.WriteString("g,v\n")
+	wantRows := 0
+	for jb.Len() < targetBytes {
+		fmt.Fprintf(&jb, `{"g":"g%d","v":1}`+"\n", wantRows%4)
+		fmt.Fprintf(&cb, "g%d,1\n", wantRows%4)
+		wantRows++
+	}
+	for cb.Len() < targetBytes {
+		fmt.Fprintf(&cb, "g%d,1\n", wantRows%4)
+		wantRows++
+	}
+	// Match exact row count per corpus via ExecuteBytes vs ExecuteReaderAt:
+	for _, tc := range []struct {
+		name string
+		data []byte
+		opts []zj.Option
+	}{
+		{"jsonl", jb.Bytes(), nil},
+		{"csv", cb.Bytes(), []zj.Option{zj.WithFormat(zj.FormatCSV)}},
+	} {
+		for _, expr := range []string{`count`, `group_by(.g) | {g: .key, n: count, s: sum(.v)}`} {
+			q, err := zj.Compile(expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var outBytes, outPread bytes.Buffer
+			if err := q.ExecuteBytes(tc.data, &outBytes, tc.opts...); err != nil {
+				t.Fatalf("%s %s ExecuteBytes: %v", tc.name, expr, err)
+			}
+			if err := q.ExecuteReaderAt(bytes.NewReader(tc.data), int64(len(tc.data)), &outPread, tc.opts...); err != nil {
+				t.Fatalf("%s %s ExecuteReaderAt: %v", tc.name, expr, err)
+			}
+			if outPread.String() != outBytes.String() {
+				t.Fatalf("%s %s mismatch on absorbed tail sliver:\npread=%s\nbytes=%s", tc.name, expr, outPread.String(), outBytes.String())
+			}
+		}
+	}
+}
