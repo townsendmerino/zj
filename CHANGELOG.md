@@ -8,6 +8,7 @@
 - Count skipped malformed records in `zj.Stats.RecordsSkipped`, include the skipped count in `--stats`, and report non-zero skips on standard error.
 - Make parallel `sum`, `avg`, and quantile aggregations repeatable across runs and independent of `-j`, and document the 65,536-value quantile sample threshold.
 - Accept leading-minus queries such as `-.a` without `--`, print the `zj:` prefix once in error messages, and document differences from `jq` in the README.
+- Skip unreferenced CSV and TSV columns, prune filtered rows before scanning trailing columns, recycle low-cardinality `group_by` bucket tables across deterministic aggregation shards, and read absorbed final `pread` tail slivers through end-of-file.
 
 ## [v0.2.1] - 2026-12-29
 

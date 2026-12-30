@@ -41,3 +41,26 @@ func ExampleCompile() {
 	// {"route":"/api/auth","errors":1,"avg_ms":60}
 	// {"route":"/api/pay","errors":2,"avg_ms":150}
 }
+
+func ExampleQuery_NewSession() {
+	q, err := zj.Compile(`group_by(.env) | {env: .key, n: count, sum_ms: sum(.ms)} | sort_by(.env)`)
+	if err != nil {
+		panic(err)
+	}
+
+	var out bytes.Buffer
+	sess := q.NewSession(&out, zj.WithWorkers(2))
+	if err := sess.ExecuteBytes([]byte("{\"env\":\"prod\",\"ms\":12}\n{\"env\":\"stage\",\"ms\":5}\n")); err != nil {
+		panic(err)
+	}
+	if err := sess.ExecuteStream(strings.NewReader("env,ms\nprod,18\n"), zj.WithFormat(zj.FormatCSV)); err != nil {
+		panic(err)
+	}
+	if err := sess.Finish(); err != nil {
+		panic(err)
+	}
+	fmt.Print(out.String())
+	// Output:
+	// {"env":"prod","n":2,"sum_ms":30}
+	// {"env":"stage","n":1,"sum_ms":5}
+}
