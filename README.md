@@ -18,6 +18,7 @@
   - [1. Zero-Allocation Path Getters (`Get`, `GetString`, `GetInt`, `GetFloat`)](#1-zero-allocation-path-getters-get-getstring-getint-getfloat)
   - [2. Compiled Multi-Core Query & Analytics Pipelines (`Compile`, `ExecuteBytes`, `ExecuteStream`)](#2-compiled-multi-core-query--analytics-pipelines-compile-executebytes-executestream)
 - [CLI Reference (`cmd/zj`)](#cli-reference-cmdzj)
+- [Differences from `jq`](#differences-from-jq)
 - [Benchmarks (Apple M1 Pro, 8 Cores)](#benchmarks-apple-m1-pro-8-cores)
 - [Security & Memory Governance](#security--memory-governance)
 - [License](#license)
@@ -151,6 +152,15 @@ In CSV and TSV inputs, a cell whose text is a valid RFC 8259 JSON number (for ex
 In JSON and JSONL inputs, `zj` enforces strict RFC 8259 syntax: non-standard number spellings such as `NaN`, `Infinity`, `-Infinity`, leading zeros (`01`), leading plus signs (`+1`), and bare leading or trailing decimal points (`.5`, `1.`) count as malformed. By default, malformed records are skipped (blank lines are ignored) and `zj` reports the skipped count on standard error and in `--stats`; pass `--strict` (or `zj.WithStrict(true)`) to stop with an error on the first malformed record.
 
 Quantile aggregations (`p50`–`p99`) are exact up to 65,536 numeric values per group (or overall for ungrouped queries); above 65,536 values per group, quantiles are estimates from a deterministic 65,536-value reservoir sample.
+
+---
+
+## Differences from `jq`
+
+- **Type errors yield `null`:** Applying a field lookup, arithmetic operator, or built-in to an incompatible type returns `null` rather than aborting execution with an error.
+- **Numbers keep their source spelling:** Unmodified numbers retain their input token representation (`1e3` stays `1e3`, and `1e-2 | tostring` yields `"1e-2"`), so output matches `jq` byte for byte only when number spellings match.
+- **Identity `.` passes records through as written:** On JSON and JSONL inputs, `.` emits each valid record verbatim without reformatting or deduplicating duplicate object keys.
+- **Strict RFC 8259 input syntax:** Non-standard number literals that `jq` accepts (`NaN`, `Infinity`, `-Infinity`, `01`, `+1`, `.5`, `1.`) are treated as malformed records (skipped with a count on standard error by default, or rejected under `--strict`).
 
 ---
 

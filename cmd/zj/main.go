@@ -142,6 +142,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					continue
 				}
 			}
+			if len(positional) == 0 && isLeadingMinusQuery(a) {
+				positional = append(positional, a)
+				continue
+			}
 			fmt.Fprintf(stderr, "zj: unknown flag %q\n", a)
 			return 2
 		}
@@ -156,7 +160,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	q, err := zj.Compile(queryStr)
 	if err != nil {
-		fmt.Fprintf(stderr, "zj: %v\n", err)
+		fmt.Fprintf(stderr, "zj: %s\n", cleanErrMsg(err))
 		return 2
 	}
 
@@ -393,6 +397,25 @@ func slicesClone(s []zj.Option) []zj.Option {
 	return out
 }
 
+func isLeadingMinusQuery(a string) bool {
+	if len(a) < 2 || a[0] != '-' {
+		return false
+	}
+	if a[1] == '-' && len(a) > 2 && ((a[2] >= 'a' && a[2] <= 'z') || (a[2] >= 'A' && a[2] <= 'Z')) {
+		return false
+	}
+	switch a[1] {
+	case '.', '(', '[', '$', ' ', '\t', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return true
+	}
+	_, err := zj.Compile(a)
+	return err == nil
+}
+
+func cleanErrMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), "zj: ")
+}
+
 func reportErr(stderr io.Writer, err error) int {
 	if isBrokenPipe(err) {
 		return 0
@@ -400,7 +423,7 @@ func reportErr(stderr io.Writer, err error) int {
 	if errors.Is(err, context.Canceled) {
 		return 130
 	}
-	fmt.Fprintf(stderr, "zj: %v\n", err)
+	fmt.Fprintf(stderr, "zj: %s\n", cleanErrMsg(err))
 	return 1
 }
 
