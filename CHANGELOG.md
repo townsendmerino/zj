@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [v0.2.0] - 2026-12-29
 
 ### Performance & Memory
 - **3.07–3.68 GiB/s end-to-end throughput (`65–115×` faster than `jq`, `70.8×` faster than `awk`) & 85% lower Peak RSS (`15.7–26.0 MiB`):** Added `Query.ExecuteReaderAt` parallel lock-free `pread` `1 MiB` recycled worker ring as the default `cmd/zj` file engine (with opt-in `--mmap`) plus `workers+2` recycled chunk buffers in `ExecuteStream`, keeping Peak RSS constant across `100 MiB` to `100 GiB` files and pipes.
