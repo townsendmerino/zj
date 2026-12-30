@@ -148,6 +148,8 @@ zj --csv 'select(.status >= 500) | group_by(.route) | {route: .key, n: count, su
 
 In CSV and TSV inputs, a cell whose text is a valid RFC 8259 JSON number (for example `42`, `-0.5`, or `1e3`, but not `08123`, `+1`, or `NaN`) is read as a number across all query stages; every other cell is a string.
 
+In JSON and JSONL inputs, `zj` enforces strict RFC 8259 syntax: non-standard number spellings such as `NaN`, `Infinity`, `-Infinity`, leading zeros (`01`), leading plus signs (`+1`), and bare leading or trailing decimal points (`.5`, `1.`) count as malformed. By default, malformed records are skipped (blank lines are ignored) and `zj` reports the skipped count on standard error and in `--stats`; pass `--strict` (or `zj.WithStrict(true)`) to stop with an error on the first malformed record.
+
 ---
 
 ## Benchmarks (Apple M1 Pro, 8 Cores)

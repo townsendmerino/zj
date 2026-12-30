@@ -370,8 +370,6 @@ func TestRandomCSVCellTypingStageInvariance(t *testing.T) {
 // it passes once any field other than the three above reads 2 after this run. The command
 // line half of this finding is in cmd/zj/review_repro_test.go.
 func TestReproStatsCountSkippedRecords(t *testing.T) {
-	reviewRepro(t, "zj-4")
-
 	data := []byte(`{"step":1,"loss":0.5}` + "\n" +
 		`{"step":2,"loss":NaN}` + "\n" +
 		`{"step":3,"loss":0.25}` + "\n" +
@@ -393,6 +391,28 @@ func TestReproStatsCountSkippedRecords(t *testing.T) {
 		}
 		f := rv.Field(i)
 		if (f.CanInt() && f.Int() == 2) || (f.CanUint() && f.Uint() == 2) {
+			// Verify blank lines do not count as skipped records and all non-RFC-8259 literals do across engines:
+			ext := []byte("\n  \t \r\n" +
+				`{"v":1}` + "\n" +
+				`{"v":NaN}` + "\n" +
+				`{"v":Infinity}` + "\n" +
+				`{"v":-Infinity}` + "\n" +
+				`{"v":01}` + "\n" +
+				`{"v":+1}` + "\n" +
+				`{"v":.5}` + "\n" +
+				`{"v":1.}` + "\n\n" +
+				`{"v":2}` + "\n")
+			for _, fn := range []func(*testing.T, string, []byte, ...zj.Option) (string, error){reproExec, reproExecStream} {
+				var st2 zj.Stats
+				out2, err2 := fn(t, `count`, ext, zj.WithFormat(zj.FormatJSONL), zj.WithStats(&st2))
+				if err2 != nil || out2 != "2\n" || st2.RecordsRead != 2 || st2.RecordsSkipped != 7 {
+					t.Fatalf("extended skipped stats got out=%q err=%v st=%+v, want read=2 skipped=7", out2, err2, st2)
+				}
+			}
+			var stClean zj.Stats
+			if _, err3 := reproExec(t, `count`, []byte("\n{\"v\":1}\n\n{\"v\":2}\n"), zj.WithFormat(zj.FormatJSONL), zj.WithStats(&stClean)); err3 != nil || stClean.RecordsSkipped != 0 {
+				t.Fatalf("blank lines counted as skipped: err=%v st=%+v", err3, stClean)
+			}
 			return
 		}
 	}

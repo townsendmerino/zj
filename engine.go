@@ -36,6 +36,7 @@ const (
 type Stats struct {
 	BytesRead      int64
 	RecordsRead    int64
+	RecordsSkipped int64
 	RecordsEmitted int64
 }
 
@@ -180,6 +181,7 @@ func (s *Session) mergeFileStats(st *Stats) {
 	}
 	s.userStats.BytesRead += st.BytesRead
 	s.userStats.RecordsRead += st.RecordsRead
+	s.userStats.RecordsSkipped += st.RecordsSkipped
 	s.userStats.RecordsEmitted += st.RecordsEmitted
 }
 
@@ -692,7 +694,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 		var colBuf []Value
 		wbPtr, wBuf := getPreadBuf(int(vChunk+lookahead), cfg.maxMemory)
 		defer func() { putPreadBuf(wbPtr, wBuf) }()
-		var totalRead int64
+		var totalRead, totalSkip int64
 		for k := int64(0); k < numChunks; k++ {
 			if err := cfg.ctx.Err(); err != nil {
 				return err
@@ -715,13 +717,14 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 				return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, opts...)
 			}
 			wa.beginShard(shardBase + k)
-			var rd int64
+			var rd, sk int64
 			if fmtMode == FormatCSV || fmtMode == FormatTSV {
 				rd, _, err = q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, redIdx, &ec, &colBuf, &cfg, nil, wa)
 			} else {
-				rd, _, err = q.processJSONLShard(slice, slice, realEnd >= size, redIdx, &ec, &cfg, nil, wa)
+				rd, sk, _, err = q.processJSONLShard(slice, slice, realEnd >= size, redIdx, &ec, &cfg, nil, wa)
 			}
 			totalRead += rd
+			totalSkip += sk
 			if err != nil {
 				var mlErr *multiLineJSONError
 				if errors.As(err, &mlErr) {
@@ -737,6 +740,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 		}
 		if cfg.stats != nil {
 			cfg.stats.RecordsRead += totalRead
+			cfg.stats.RecordsSkipped += totalSkip
 		}
 		return q.commitOrFinishReducer(redIdx, []*workerAgg{wa}, numChunks, w, &cfg)
 	}
@@ -752,7 +756,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 		aggs, shardBase, _ := cfg.allocWorkerAggs(&q.stages[redIdx], workers)
 		var nextChunk atomic.Int64
 		var firstErr atomic.Pointer[errBox]
-		var totalRead atomic.Int64
+		var totalRead, totalSkip atomic.Int64
 		var wg sync.WaitGroup
 		for wIdx := range workers {
 			wg.Add(1)
@@ -788,18 +792,21 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 						return
 					}
 					wa.beginShard(shardBase + k)
-					var rd int64
+					var rd, sk int64
 					var perr error
 					if fmtMode == FormatCSV || fmtMode == FormatTSV {
 						rd, _, perr = q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, redIdx, &ec, &colBuf, &cfg, nil, wa)
 					} else {
-						rd, _, perr = q.processJSONLShard(slice, slice, realEnd >= size, redIdx, &ec, &cfg, nil, wa)
+						rd, sk, _, perr = q.processJSONLShard(slice, slice, realEnd >= size, redIdx, &ec, &cfg, nil, wa)
 					}
 					if perr != nil {
 						firstErr.CompareAndSwap(nil, &errBox{err: perr})
 						return
 					}
 					totalRead.Add(rd)
+					if sk > 0 {
+						totalSkip.Add(sk)
+					}
 				}
 			}(wIdx)
 		}
@@ -826,6 +833,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 		}
 		if cfg.stats != nil {
 			cfg.stats.RecordsRead += totalRead.Load()
+			cfg.stats.RecordsSkipped += totalSkip.Load()
 		}
 		return q.commitOrFinishReducer(redIdx, aggs, numChunks, w, &cfg)
 	}
@@ -838,7 +846,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 		var colBuf []Value
 		wbPtr, wBuf := getPreadBuf(int(vChunk+lookahead), cfg.maxMemory)
 		defer func() { putPreadBuf(wbPtr, wBuf) }()
-		var totalRead, totalEmitted int64
+		var totalRead, totalSkip, totalEmitted int64
 		for k := int64(0); k < numChunks; k++ {
 			if err := cfg.ctx.Err(); err != nil {
 				return err
@@ -851,14 +859,14 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 				continue
 			}
 			if fmtMode == FormatCSV && bytes.IndexByte(slice, '"') >= 0 && csvChunkHasEmbeddedNewline(slice, ',') {
-				return q.finishTailViaStream(ra, realStart, size, fmtMode, headerMap, headerNames, &slotCols, maxCol, w, &cfg, totalRead, totalEmitted)
+				return q.finishTailViaStream(ra, realStart, size, fmtMode, headerMap, headerNames, &slotCols, maxCol, w, &cfg, totalRead, totalSkip, totalEmitted)
 			}
-			var rd, em int64
+			var rd, sk, em int64
 			var perr error
 			if fmtMode == FormatCSV || fmtMode == FormatTSV {
 				rd, em, perr = q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, len(q.stages), &ec, &colBuf, &cfg, &out, nil)
 			} else {
-				rd, em, perr = q.processJSONLShard(slice, slice, realEnd >= size, len(q.stages), &ec, &cfg, &out, nil)
+				rd, sk, em, perr = q.processJSONLShard(slice, slice, realEnd >= size, len(q.stages), &ec, &cfg, &out, nil)
 			}
 			if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
 				return ErrLimitExceeded
@@ -866,6 +874,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 			var mlErr *multiLineJSONError
 			if errors.As(perr, &mlErr) {
 				totalRead += rd
+				totalSkip += sk
 				totalEmitted += em
 				if len(out) > 0 {
 					if _, werr := w.Write(out); werr != nil {
@@ -873,12 +882,13 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 					}
 					out = out[:0]
 				}
-				return q.finishMultiLineTailViaReaderAt(ra, realStart+int64(mlErr.relOff), size, w, &cfg, totalRead, totalEmitted)
+				return q.finishMultiLineTailViaReaderAt(ra, realStart+int64(mlErr.relOff), size, w, &cfg, totalRead, totalSkip, totalEmitted)
 			}
 			if perr != nil {
 				return perr
 			}
 			totalRead += rd
+			totalSkip += sk
 			totalEmitted += em
 			if len(out) > 0 {
 				if _, werr := w.Write(out); werr != nil {
@@ -892,6 +902,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 		}
 		if cfg.stats != nil {
 			cfg.stats.RecordsRead += totalRead
+			cfg.stats.RecordsSkipped += totalSkip
 			cfg.stats.RecordsEmitted += totalEmitted
 		}
 		return nil
@@ -949,13 +960,13 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 					return
 				}
 				bp, buf := getOutBuf(cfg.maxMemory)
-				var rd, em int64
+				var rd, sk, em int64
 				var perr error
 				if len(slice) > 0 {
 					if fmtMode == FormatCSV || fmtMode == FormatTSV {
 						rd, em, perr = q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, len(q.stages), &ec, &colBuf, &cfg, &buf, nil)
 					} else {
-						rd, em, perr = q.processJSONLShard(slice, slice, realEnd >= size, len(q.stages), &ec, &cfg, &buf, nil)
+						rd, sk, em, perr = q.processJSONLShard(slice, slice, realEnd >= size, len(q.stages), &ec, &cfg, &buf, nil)
 					}
 					if cfg.maxMemory > 0 && int64(len(buf)) > cfg.maxMemory {
 						perr = ErrLimitExceeded
@@ -963,7 +974,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 				}
 				*bp = buf
 				select {
-				case resCh <- chunkResult{idx: k, bufPtr: bp, read: rd, emitted: em, startOff: realStart, endOff: realEnd, err: perr}:
+				case resCh <- chunkResult{idx: k, bufPtr: bp, read: rd, skipped: sk, emitted: em, startOff: realStart, endOff: realEnd, err: perr}:
 				case <-ctx.Done():
 					putOutBuf(bp, buf)
 					<-sem
@@ -980,7 +991,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 
 	pending := make(map[int64]chunkResult, window)
 	expect := int64(0)
-	var totalRead, totalEmitted int64
+	var totalRead, totalSkip, totalEmitted int64
 	var retErr error
 	fallbackChunk := int64(-1)
 	fallbackMultiLine := false
@@ -1026,6 +1037,7 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 				out := *cur.bufPtr
 				if retErr == nil && (fallbackChunk < 0 || cur.idx < fallbackChunk || (fallbackMultiLine && cur.idx == fallbackChunk)) {
 					totalRead += cur.read
+					totalSkip += cur.skipped
 					totalEmitted += cur.emitted
 					if len(out) > 0 {
 						if _, werr := w.Write(out); werr != nil {
@@ -1053,23 +1065,25 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 	}
 	if fallbackChunk >= 0 {
 		if fallbackMultiLine {
-			return q.finishMultiLineTailViaReaderAt(ra, flushedEndOff, size, w, &cfg, totalRead, totalEmitted)
+			return q.finishMultiLineTailViaReaderAt(ra, flushedEndOff, size, w, &cfg, totalRead, totalSkip, totalEmitted)
 		}
-		return q.finishTailViaStream(ra, flushedEndOff, size, fmtMode, headerMap, headerNames, &slotCols, maxCol, w, &cfg, totalRead, totalEmitted)
+		return q.finishTailViaStream(ra, flushedEndOff, size, fmtMode, headerMap, headerNames, &slotCols, maxCol, w, &cfg, totalRead, totalSkip, totalEmitted)
 	}
 	if err := cfg.ctx.Err(); err != nil {
 		return err
 	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += totalRead
+		cfg.stats.RecordsSkipped += totalSkip
 		cfg.stats.RecordsEmitted += totalEmitted
 	}
 	return nil
 }
 
-func (q *Query) finishTailViaStream(ra io.ReaderAt, offset, size int64, fmtMode Format, headerMap map[string]int, headerNames []string, slotCols *[64]int32, maxCol int, w io.Writer, cfg *execConfig, prevRead, prevEmitted int64) error {
+func (q *Query) finishTailViaStream(ra io.ReaderAt, offset, size int64, fmtMode Format, headerMap map[string]int, headerNames []string, slotCols *[64]int32, maxCol int, w io.Writer, cfg *execConfig, prevRead, prevSkip, prevEmitted int64) error {
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += prevRead
+		cfg.stats.RecordsSkipped += prevSkip
 		cfg.stats.RecordsEmitted += prevEmitted
 	}
 	if offset >= size {
@@ -1088,14 +1102,16 @@ func (q *Query) finishTailViaStream(ra io.ReaderAt, offset, size int64, fmtMode 
 	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += tailStats.RecordsRead
+		cfg.stats.RecordsSkipped += tailStats.RecordsSkipped
 		cfg.stats.RecordsEmitted += tailStats.RecordsEmitted
 	}
 	return nil
 }
 
-func (q *Query) finishMultiLineTailViaReaderAt(ra io.ReaderAt, offset, size int64, w io.Writer, cfg *execConfig, prevRead, prevEmitted int64) error {
+func (q *Query) finishMultiLineTailViaReaderAt(ra io.ReaderAt, offset, size int64, w io.Writer, cfg *execConfig, prevRead, prevSkip, prevEmitted int64) error {
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += prevRead
+		cfg.stats.RecordsSkipped += prevSkip
 		cfg.stats.RecordsEmitted += prevEmitted
 	}
 	if offset >= size {
@@ -1112,6 +1128,7 @@ func (q *Query) finishMultiLineTailViaReaderAt(ra io.ReaderAt, offset, size int6
 	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += tailStats.RecordsRead
+		cfg.stats.RecordsSkipped += tailStats.RecordsSkipped
 		cfg.stats.RecordsEmitted += tailStats.RecordsEmitted
 	}
 	return nil
@@ -1808,9 +1825,12 @@ func (q *Query) execJSONBytes(data []byte, w io.Writer, cfg *execConfig) error {
 	if data[pos] == '[' && q.elemSubQuery != nil {
 		end, ok := skipComposite(data, pos)
 		if ok && skipWS(data, end) == len(data) {
-			elemSlices, err := sliceTopLevelArrayElements(data[pos:end], cfg.strict)
+			elemSlices, skipped, err := sliceTopLevelArrayElements(data[pos:end], cfg.strict)
 			if err != nil {
 				return err
+			}
+			if cfg.stats != nil {
+				cfg.stats.RecordsSkipped += skipped
 			}
 			return q.elemSubQuery.execRecordSlices(elemSlices, w, cfg)
 		}
@@ -1850,9 +1870,12 @@ func (q *Query) execJSONBytes(data []byte, w io.Writer, cfg *execConfig) error {
 		return q.execJSONShards(data, shards, w, cfg)
 	}
 
-	recSlices, err := sliceMultiLineJSONValues(data, cfg.strict)
+	recSlices, skipped, err := sliceMultiLineJSONValues(data, cfg.strict)
 	if err != nil {
 		return err
+	}
+	if cfg.stats != nil {
+		cfg.stats.RecordsSkipped += skipped
 	}
 	return q.execRecordSlices(recSlices, w, cfg)
 }
@@ -1887,60 +1910,65 @@ func cutNewlineShards(data []byte, targetChunk int) [][]byte {
 	return shards
 }
 
-func sliceTopLevelArrayElements(arr []byte, strict bool) ([][]byte, error) {
+func sliceTopLevelArrayElements(arr []byte, strict bool) ([][]byte, int64, error) {
 	pos := skipWS(arr, 0)
 	if pos >= len(arr) || arr[pos] != '[' {
 		if strict {
-			return nil, fmt.Errorf("%w: expected '['", ErrSyntax)
+			return nil, 0, fmt.Errorf("%w: expected '['", ErrSyntax)
 		}
-		return nil, nil
+		return nil, 0, nil
 	}
 	pos = skipWS(arr, pos+1)
 	if pos < len(arr) && arr[pos] == ']' {
-		return nil, nil
+		return nil, 0, nil
 	}
 	var elems [][]byte
+	var skipped int64
 	for pos < len(arr) {
 		start := pos
 		endV, ok := skipValueFast(arr, pos)
 		if !ok {
 			if strict {
-				return nil, fmt.Errorf("%w: malformed element in top-level JSON array", ErrSyntax)
+				return nil, 0, fmt.Errorf("%w: malformed element in top-level JSON array", ErrSyntax)
 			}
-			return elems, nil
+			skipped++
+			return elems, skipped, nil
 		}
 		elems = append(elems, arr[start:endV])
 		pos = skipWS(arr, endV)
 		if pos >= len(arr) {
 			if strict {
-				return nil, fmt.Errorf("%w: unclosed top-level JSON array", ErrSyntax)
+				return nil, 0, fmt.Errorf("%w: unclosed top-level JSON array", ErrSyntax)
 			}
 			break
 		}
 		if arr[pos] == ']' {
-			return elems, nil
+			return elems, skipped, nil
 		}
 		if arr[pos] != ',' {
 			if strict {
-				return nil, fmt.Errorf("%w: expected ',' in JSON array", ErrSyntax)
+				return nil, 0, fmt.Errorf("%w: expected ',' in JSON array", ErrSyntax)
 			}
+			skipped++
 			break
 		}
 		pos = skipWS(arr, pos+1)
 	}
-	return elems, nil
+	return elems, skipped, nil
 }
 
-func sliceMultiLineJSONValues(data []byte, strict bool) ([][]byte, error) {
+func sliceMultiLineJSONValues(data []byte, strict bool) ([][]byte, int64, error) {
 	var recs [][]byte
+	var skipped int64
 	pos := skipWS(data, 0)
 	for pos < len(data) {
 		start := pos
 		end, ok := skipValueFast(data, pos)
 		if !ok {
 			if strict {
-				return nil, fmt.Errorf("%w: invalid JSON value at byte %d", ErrSyntax, pos)
+				return nil, 0, fmt.Errorf("%w: invalid JSON value at byte %d", ErrSyntax, pos)
 			}
+			skipped++
 			if end >= len(data) && (data[pos] == '{' || data[pos] == '[' || data[pos] == '"') {
 				break
 			}
@@ -1955,7 +1983,7 @@ func sliceMultiLineJSONValues(data []byte, strict bool) ([][]byte, error) {
 		recs = append(recs, data[start:end])
 		pos = skipWS(data, end)
 	}
-	return recs, nil
+	return recs, skipped, nil
 }
 
 func (q *Query) execMultiLineJSONStream(first []byte, initBytes int64, r io.Reader, w io.Writer, cfg *execConfig) error {
@@ -1997,7 +2025,7 @@ func (q *Query) execMultiLineJSONStreamInto(first []byte, initBytes int64, r io.
 	flushLim := outFlushThreshold(cfg.maxMemory)
 
 	var ec evalCtx
-	var totalRead, totalEmitted int64
+	var totalRead, totalSkip, totalEmitted int64
 	stopStage := len(targetQ.stages)
 	if redIdx >= 0 {
 		stopStage = redIdx
@@ -2056,16 +2084,19 @@ func (q *Query) execMultiLineJSONStreamInto(first []byte, initBytes int64, r io.
 					return fmt.Errorf("%w: malformed JSON in stream", ErrSyntax)
 				}
 				if eof && endV >= len(carry) {
+					totalSkip++
 					p = len(carry)
 					break
 				}
 				nl := bytes.IndexByte(carry[p:], '\n')
 				if nl < 0 {
 					if eof {
+						totalSkip++
 						p = len(carry)
 					}
 					break
 				}
+				totalSkip++
 				p += nl + 1
 				madeProgress = true
 				continue
@@ -2077,15 +2108,17 @@ func (q *Query) execMultiLineJSONStreamInto(first []byte, initBytes int64, r io.
 			if cfg.maxMemory > 0 && int64(len(rec)) > cfg.maxMemory {
 				return ErrLimitExceeded
 			}
-			totalRead++
 			execQ := q
 			if inTopArray {
 				execQ = q.elemSubQuery
 			}
 			if err := execQ.processOneJSONRecord(rec, stopStage, &ec, cfg, &out, &totalEmitted, wa); err != nil {
-				if cfg.strict || err == ErrLimitExceeded {
+				if cfg.strict || !errors.Is(err, ErrSyntax) {
 					return err
 				}
+				totalSkip++
+			} else {
+				totalRead++
 			}
 			if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
 				return ErrLimitExceeded
@@ -2107,7 +2140,12 @@ func (q *Query) execMultiLineJSONStreamInto(first []byte, initBytes int64, r io.
 			carry = append(carry[:0], carry[p:]...)
 		}
 		if eof && (!madeProgress || len(carry) == 0) {
-			if cfg.strict && (inTopArray || len(skipWSBytes(carry)) > 0) {
+			if len(skipWSBytes(carry)) > 0 {
+				if cfg.strict {
+					return fmt.Errorf("%w: unclosed or trailing bytes at EOF", ErrSyntax)
+				}
+				totalSkip++
+			} else if cfg.strict && inTopArray {
 				return fmt.Errorf("%w: unclosed or trailing bytes at EOF", ErrSyntax)
 			}
 			break
@@ -2135,6 +2173,7 @@ func (q *Query) execMultiLineJSONStreamInto(first []byte, initBytes int64, r io.
 	if cfg.stats != nil {
 		cfg.stats.BytesRead = totalBytes
 		cfg.stats.RecordsRead += totalRead
+		cfg.stats.RecordsSkipped += totalSkip
 	}
 	if extAgg != nil {
 		return nil
@@ -2177,7 +2216,7 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 			wa, shardBase, _ := cfg.acquireLimitAgg(&q.stages[redIdx])
 			wa.beginShard(shardBase)
 			var ec evalCtx
-			var totalRead int64
+			var totalRead, totalSkip int64
 			for _, raw := range recs {
 				if err := cfg.ctx.Err(); err != nil {
 					return err
@@ -2188,15 +2227,18 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 				if cfg.maxMemory > 0 && int64(len(raw)) > cfg.maxMemory {
 					return ErrLimitExceeded
 				}
-				totalRead++
 				if err := q.processOneJSONRecord(raw, redIdx, &ec, cfg, nil, nil, wa); err != nil {
-					if cfg.strict || err == ErrLimitExceeded {
+					if cfg.strict || !errors.Is(err, ErrSyntax) {
 						return err
 					}
+					totalSkip++
+				} else {
+					totalRead++
 				}
 			}
 			if cfg.stats != nil {
 				cfg.stats.RecordsRead += totalRead
+				cfg.stats.RecordsSkipped += totalSkip
 			}
 			return q.commitOrFinishReducer(redIdx, []*workerAgg{wa}, 1, w, cfg)
 		}
@@ -2205,7 +2247,7 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 		aggs, shardBase, _ := cfg.allocWorkerAggs(&q.stages[redIdx], workers)
 		var nextBatch atomic.Int64
 		var firstErr atomic.Pointer[errBox]
-		var totalRead atomic.Int64
+		var totalRead, totalSkip atomic.Int64
 		var wg sync.WaitGroup
 		for wIdx := range workers {
 			wg.Add(1)
@@ -2229,21 +2271,26 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 						wa.beginShard(shardBase + int64(bIdx))
 						start := bIdx * batchSize
 						end := min(len(recs), start+batchSize)
-						var readCnt int64
+						var readCnt, skipCnt int64
 						for _, raw := range recs[start:end] {
 							if cfg.maxMemory > 0 && int64(len(raw)) > cfg.maxMemory {
 								firstErr.CompareAndSwap(nil, &errBox{err: ErrLimitExceeded})
 								return nil
 							}
-							readCnt++
 							if err := q.processOneJSONRecord(raw, redIdx, &ec, cfg, nil, nil, wa); err != nil {
-								if cfg.strict || err == ErrLimitExceeded {
+								if cfg.strict || !errors.Is(err, ErrSyntax) {
 									firstErr.CompareAndSwap(nil, &errBox{err: err})
 									return nil
 								}
+								skipCnt++
+							} else {
+								readCnt++
 							}
 						}
 						totalRead.Add(readCnt)
+						if skipCnt > 0 {
+							totalSkip.Add(skipCnt)
+						}
 					}
 				})
 			}(wIdx)
@@ -2257,6 +2304,7 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 		}
 		if cfg.stats != nil {
 			cfg.stats.RecordsRead += totalRead.Load()
+			cfg.stats.RecordsSkipped += totalSkip.Load()
 		}
 		return q.commitOrFinishReducer(redIdx, aggs, int64(numBatches), w, cfg)
 	}
@@ -2266,7 +2314,7 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 	defer func() { putOutBuf(bufPtr, out) }()
 	flushLim := outFlushThreshold(cfg.maxMemory)
 
-	var totalRead, totalEmitted int64
+	var totalRead, totalSkip, totalEmitted int64
 	for _, raw := range recs {
 		if err := cfg.ctx.Err(); err != nil {
 			return err
@@ -2274,11 +2322,13 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 		if cfg.maxMemory > 0 && int64(len(raw)) > cfg.maxMemory {
 			return ErrLimitExceeded
 		}
-		totalRead++
 		if err := q.processOneJSONRecord(raw, len(q.stages), &ec, cfg, &out, &totalEmitted, nil); err != nil {
-			if cfg.strict || err == ErrLimitExceeded {
+			if cfg.strict || !errors.Is(err, ErrSyntax) {
 				return err
 			}
+			totalSkip++
+		} else {
+			totalRead++
 		}
 		if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
 			return ErrLimitExceeded
@@ -2300,6 +2350,7 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += totalRead
+		cfg.stats.RecordsSkipped += totalSkip
 		cfg.stats.RecordsEmitted += totalEmitted
 	}
 	return nil
@@ -2309,21 +2360,23 @@ type chunkResult struct {
 	idx      int64
 	bufPtr   *[]byte
 	read     int64
+	skipped  int64
 	emitted  int64
 	startOff int64
 	endOff   int64
 	err      error
 }
 
-func (q *Query) finishMultiLineTailBytes(tail []byte, w io.Writer, cfg *execConfig, prevRead, prevEmitted int64) error {
+func (q *Query) finishMultiLineTailBytes(tail []byte, w io.Writer, cfg *execConfig, prevRead, prevSkip, prevEmitted int64) error {
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += prevRead
+		cfg.stats.RecordsSkipped += prevSkip
 		cfg.stats.RecordsEmitted += prevEmitted
 	}
 	if len(tail) == 0 {
 		return nil
 	}
-	recs, err := sliceMultiLineJSONValues(tail, cfg.strict)
+	recs, skipped, err := sliceMultiLineJSONValues(tail, cfg.strict)
 	if err != nil {
 		return err
 	}
@@ -2337,6 +2390,7 @@ func (q *Query) finishMultiLineTailBytes(tail []byte, w io.Writer, cfg *execConf
 	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += tailStats.RecordsRead
+		cfg.stats.RecordsSkipped += skipped + tailStats.RecordsSkipped
 		cfg.stats.RecordsEmitted += tailStats.RecordsEmitted
 	}
 	return nil
@@ -2350,9 +2404,12 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 		curOff += len(sh)
 	}
 	restartAllMultiLine := func() error {
-		recs, err := sliceMultiLineJSONValues(fullData, cfg.strict)
+		recs, skipped, err := sliceMultiLineJSONValues(fullData, cfg.strict)
 		if err != nil {
 			return err
+		}
+		if cfg.stats != nil {
+			cfg.stats.RecordsSkipped += skipped
 		}
 		return q.execRecordSlices(recs, w, cfg)
 	}
@@ -2362,7 +2419,7 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 	if redIdx >= 0 && q.stages[redIdx].kind == stageLimit {
 		wa, shardBase, prevEntries := cfg.acquireLimitAgg(&q.stages[redIdx])
 		var ec evalCtx
-		var totalRead int64
+		var totalRead, totalSkip int64
 		for sIdx, sh := range shards {
 			if err := cfg.ctx.Err(); err != nil {
 				return err
@@ -2371,8 +2428,9 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 				break
 			}
 			wa.beginShard(shardBase + int64(sIdx))
-			rd, _, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
+			rd, sk, _, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
 			totalRead += rd
+			totalSkip += sk
 			if err != nil {
 				var mlErr *multiLineJSONError
 				if errors.As(err, &mlErr) {
@@ -2384,6 +2442,7 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 		}
 		if cfg.stats != nil {
 			cfg.stats.RecordsRead += totalRead
+			cfg.stats.RecordsSkipped += totalSkip
 		}
 		return q.commitOrFinishReducer(redIdx, []*workerAgg{wa}, int64(len(shards)), w, cfg)
 	}
@@ -2393,13 +2452,13 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 			aggs, shardBase, _ := cfg.allocWorkerAggs(&q.stages[redIdx], 1)
 			wa := aggs[0]
 			var ec evalCtx
-			var totalRead int64
+			var totalRead, totalSkip int64
 			for sIdx, sh := range shards {
 				if err := cfg.ctx.Err(); err != nil {
 					return err
 				}
 				wa.beginShard(shardBase + int64(sIdx))
-				rd, _, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
+				rd, sk, _, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
 				if err != nil {
 					var mlErr *multiLineJSONError
 					if errors.As(err, &mlErr) {
@@ -2408,9 +2467,11 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 					return err
 				}
 				totalRead += rd
+				totalSkip += sk
 			}
 			if cfg.stats != nil {
 				cfg.stats.RecordsRead += totalRead
+				cfg.stats.RecordsSkipped += totalSkip
 			}
 			return q.commitOrFinishReducer(redIdx, aggs, int64(len(shards)), w, cfg)
 		}
@@ -2418,18 +2479,19 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 		bufPtr, out := getOutBuf(cfg.maxMemory)
 		defer func() { putOutBuf(bufPtr, out) }()
 		var ec evalCtx
-		var totalRead, totalEmitted int64
+		var totalRead, totalSkip, totalEmitted int64
 		for sIdx, sh := range shards {
 			if err := cfg.ctx.Err(); err != nil {
 				return err
 			}
-			rd, em, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, len(q.stages), &ec, cfg, &out, nil)
+			rd, sk, em, err := q.processJSONLShard(sh, fullData[shardOffs[sIdx]:], true, len(q.stages), &ec, cfg, &out, nil)
 			if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
 				return ErrLimitExceeded
 			}
 			var mlErr *multiLineJSONError
 			if errors.As(err, &mlErr) {
 				totalRead += rd
+				totalSkip += sk
 				totalEmitted += em
 				if len(out) > 0 {
 					if _, werr := w.Write(out); werr != nil {
@@ -2437,12 +2499,13 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 					}
 					out = out[:0]
 				}
-				return q.finishMultiLineTailBytes(fullData[shardOffs[sIdx]+mlErr.relOff:], w, cfg, totalRead, totalEmitted)
+				return q.finishMultiLineTailBytes(fullData[shardOffs[sIdx]+mlErr.relOff:], w, cfg, totalRead, totalSkip, totalEmitted)
 			}
 			if err != nil {
 				return err
 			}
 			totalRead += rd
+			totalSkip += sk
 			totalEmitted += em
 			if len(out) > 0 {
 				if _, err := w.Write(out); err != nil {
@@ -2456,6 +2519,7 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 		}
 		if cfg.stats != nil {
 			cfg.stats.RecordsRead += totalRead
+			cfg.stats.RecordsSkipped += totalSkip
 			cfg.stats.RecordsEmitted += totalEmitted
 		}
 		return nil
@@ -2468,7 +2532,7 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 		aggs, shardBase, _ := cfg.allocWorkerAggs(&q.stages[redIdx], workers)
 		var nextShard atomic.Int64
 		var firstErr atomic.Pointer[errBox]
-		var totalRead atomic.Int64
+		var totalRead, totalSkip atomic.Int64
 		var wg sync.WaitGroup
 		for wIdx := range workers {
 			wg.Add(1)
@@ -2490,12 +2554,15 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 							return nil
 						}
 						wa.beginShard(shardBase + int64(sIdx))
-						rd, _, err := q.processJSONLShard(shards[sIdx], fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
+						rd, sk, _, err := q.processJSONLShard(shards[sIdx], fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
 						if err != nil {
 							firstErr.CompareAndSwap(nil, &errBox{err: err})
 							return nil
 						}
 						totalRead.Add(rd)
+						if sk > 0 {
+							totalSkip.Add(sk)
+						}
 					}
 				}); ferr != nil {
 					firstErr.CompareAndSwap(nil, &errBox{err: ferr})
@@ -2515,6 +2582,7 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 		}
 		if cfg.stats != nil {
 			cfg.stats.RecordsRead += totalRead.Load()
+			cfg.stats.RecordsSkipped += totalSkip.Load()
 		}
 		return q.commitOrFinishReducer(redIdx, aggs, int64(len(shards)), w, cfg)
 	}
@@ -2549,10 +2617,10 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 					return
 				}
 				bp, buf := getOutBuf(cfg.maxMemory)
-				var rd, em int64
+				var rd, sk, em int64
 				err := runFaultSafe(cfg.faultSafe, func() error {
 					var e error
-					rd, em, e = q.processJSONLShard(shards[sIdx], fullData[shardOffs[sIdx]:], true, len(q.stages), &ec, cfg, &buf, nil)
+					rd, sk, em, e = q.processJSONLShard(shards[sIdx], fullData[shardOffs[sIdx]:], true, len(q.stages), &ec, cfg, &buf, nil)
 					return e
 				})
 				if cfg.maxMemory > 0 && int64(len(buf)) > cfg.maxMemory {
@@ -2560,7 +2628,7 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 				}
 				*bp = buf
 				select {
-				case resCh <- chunkResult{idx: int64(sIdx), bufPtr: bp, read: rd, emitted: em, err: err}:
+				case resCh <- chunkResult{idx: int64(sIdx), bufPtr: bp, read: rd, skipped: sk, emitted: em, err: err}:
 				case <-ctx.Done():
 					putOutBuf(bp, buf)
 					<-sem
@@ -2577,7 +2645,7 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 
 	pending := make(map[int64]chunkResult, window)
 	expect := int64(0)
-	var totalRead, totalEmitted int64
+	var totalRead, totalSkip, totalEmitted int64
 	var retErr error
 	fallbackChunk := int64(-1)
 	fallbackRelOff := 0
@@ -2604,6 +2672,7 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 			out := *cur.bufPtr
 			if retErr == nil && (fallbackChunk < 0 || cur.idx <= fallbackChunk) {
 				totalRead += cur.read
+				totalSkip += cur.skipped
 				totalEmitted += cur.emitted
 				if len(out) > 0 {
 					if _, werr := w.Write(out); werr != nil {
@@ -2630,22 +2699,23 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 		return retErr
 	}
 	if fallbackChunk >= 0 {
-		return q.finishMultiLineTailBytes(fullData[shardOffs[int(fallbackChunk)]+fallbackRelOff:], w, cfg, totalRead, totalEmitted)
+		return q.finishMultiLineTailBytes(fullData[shardOffs[int(fallbackChunk)]+fallbackRelOff:], w, cfg, totalRead, totalSkip, totalEmitted)
 	}
 	if cfg.stats != nil {
 		cfg.stats.RecordsRead += totalRead
+		cfg.stats.RecordsSkipped += totalSkip
 		cfg.stats.RecordsEmitted += totalEmitted
 	}
 	return nil
 }
 
-func (q *Query) processJSONLShard(shard, fullFromShardStart []byte, fullAtEOF bool, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, emitCnt int64, err error) {
+func (q *Query) processJSONLShard(shard, fullFromShardStart []byte, fullAtEOF bool, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, skipCnt, emitCnt int64, err error) {
 	isLimit := wa != nil && wa.st.kind == stageLimit
 	off := 0
 	n := len(shard)
 	for off < n {
 		if isLimit && wa.collectedCount() >= wa.st.limitN {
-			return readCnt, emitCnt, nil
+			return readCnt, skipCnt, emitCnt, nil
 		}
 		lineStart := off
 		nl := bytes.IndexByte(shard[off:], '\n')
@@ -2665,24 +2735,25 @@ func (q *Query) processJSONLShard(shard, fullFromShardStart []byte, fullAtEOF bo
 			continue
 		}
 		if cfg.maxMemory > 0 && int64(len(line)) > cfg.maxMemory {
-			return readCnt, emitCnt, ErrLimitExceeded
+			return readCnt, skipCnt, emitCnt, ErrLimitExceeded
 		}
 
 		for pos < len(line) {
 			if isLimit && wa.collectedCount() >= wa.st.limitN {
-				return readCnt, emitCnt, nil
+				return readCnt, skipCnt, emitCnt, nil
 			}
 			endRec, errRec := q.processLineJSONValueAt(line[pos:], true, stopStage, ec, cfg, out, &emitCnt, wa)
 			if errRec != nil {
 				if errRec == ErrLimitExceeded {
-					return readCnt, emitCnt, errRec
+					return readCnt, skipCnt, emitCnt, errRec
 				}
 				if cfg.format == FormatAuto && (line[pos] == '{' || line[pos] == '[') && probeMultiLineJSON(fullFromShardStart[lineStart+pos:], fullAtEOF) {
-					return readCnt, emitCnt, &multiLineJSONError{relOff: lineStart + pos}
+					return readCnt, skipCnt, emitCnt, &multiLineJSONError{relOff: lineStart + pos}
 				}
 				if cfg.strict {
-					return readCnt, emitCnt, errRec
+					return readCnt, skipCnt, emitCnt, errRec
 				}
+				skipCnt++
 				break
 			}
 			readCnt++
@@ -2690,7 +2761,7 @@ func (q *Query) processJSONLShard(shard, fullFromShardStart []byte, fullAtEOF bo
 			pos = skipHorizontalWS(line, pos)
 		}
 	}
-	return readCnt, emitCnt, nil
+	return readCnt, skipCnt, emitCnt, nil
 }
 
 // extractRootSlots scans top-level key/value pairs of a JSON object starting at rec[0] == '{'
@@ -3884,23 +3955,24 @@ func (q *Query) execStreamingEOFRemainder(carry []byte, totalBytes int64, fmtMod
 		wa.beginShard(shardBase)
 		var ec evalCtx
 		var colBuf []Value
-		var rd int64
+		var rd, sk int64
 		var err error
 		if len(carry) > 0 {
 			if fmtMode == FormatCSV || fmtMode == FormatTSV {
 				rd, _, err = q.processTabularShard(carry, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, wa)
 			} else {
-				rd, _, err = q.processJSONLShard(carry, carry, true, redIdx, &ec, cfg, nil, wa)
+				rd, sk, _, err = q.processJSONLShard(carry, carry, true, redIdx, &ec, cfg, nil, wa)
 			}
 			var mlErr *multiLineJSONError
 			if errors.As(err, &mlErr) {
 				cfg.rollbackLimitAgg(prevEntries)
-				recs, serr := sliceMultiLineJSONValues(carry, cfg.strict)
+				recs, skipped, serr := sliceMultiLineJSONValues(carry, cfg.strict)
 				if serr != nil {
 					return serr
 				}
 				if cfg.stats != nil {
 					cfg.stats.BytesRead = totalBytes
+					cfg.stats.RecordsSkipped += skipped
 				}
 				return q.execRecordSlices(recs, w, cfg)
 			}
@@ -3911,6 +3983,7 @@ func (q *Query) execStreamingEOFRemainder(carry []byte, totalBytes int64, fmtMod
 		if cfg.stats != nil {
 			cfg.stats.BytesRead = totalBytes
 			cfg.stats.RecordsRead += rd
+			cfg.stats.RecordsSkipped += sk
 		}
 		return q.commitOrFinishReducer(redIdx, []*workerAgg{wa}, 1, w, cfg)
 	}
@@ -3918,13 +3991,13 @@ func (q *Query) execStreamingEOFRemainder(carry []byte, totalBytes int64, fmtMod
 	defer func() { putOutBuf(bufPtr, out) }()
 	var ec evalCtx
 	var colBuf []Value
-	var rd, em int64
+	var rd, sk, em int64
 	var err error
 	if len(carry) > 0 {
 		if fmtMode == FormatCSV || fmtMode == FormatTSV {
 			rd, em, err = q.processTabularShard(carry, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, len(q.stages), &ec, &colBuf, cfg, &out, nil)
 		} else {
-			rd, em, err = q.processJSONLShard(carry, carry, true, len(q.stages), &ec, cfg, &out, nil)
+			rd, sk, em, err = q.processJSONLShard(carry, carry, true, len(q.stages), &ec, cfg, &out, nil)
 		}
 		if cfg.maxMemory > 0 && int64(len(out)) > cfg.maxMemory {
 			return ErrLimitExceeded
@@ -3940,7 +4013,7 @@ func (q *Query) execStreamingEOFRemainder(carry []byte, totalBytes int64, fmtMod
 			if cfg.stats != nil {
 				cfg.stats.BytesRead = totalBytes
 			}
-			return q.finishMultiLineTailBytes(carry[mlErr.relOff:], w, cfg, rd, em)
+			return q.finishMultiLineTailBytes(carry[mlErr.relOff:], w, cfg, rd, sk, em)
 		}
 		if err != nil {
 			return err
@@ -3954,6 +4027,7 @@ func (q *Query) execStreamingEOFRemainder(carry []byte, totalBytes int64, fmtMod
 	if cfg.stats != nil {
 		cfg.stats.BytesRead = totalBytes
 		cfg.stats.RecordsRead += rd
+		cfg.stats.RecordsSkipped += sk
 		cfg.stats.RecordsEmitted += em
 	}
 	return nil
@@ -4031,30 +4105,33 @@ func chunkContainsMultiLineJSON(buf []byte, atEOF bool) bool {
 	return false
 }
 
-func (q *Query) processSelfContainedMultiLineTail(tail []byte, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, emitCnt int64, err error) {
-	recs, err := sliceMultiLineJSONValues(tail, cfg.strict)
+func (q *Query) processSelfContainedMultiLineTail(tail []byte, stopStage int, ec *evalCtx, cfg *execConfig, out *[]byte, wa *workerAgg) (readCnt, skipCnt, emitCnt int64, err error) {
+	recs, skipped, err := sliceMultiLineJSONValues(tail, cfg.strict)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
+	skipCnt = skipped
 	isLimit := wa != nil && wa.st.kind == stageLimit
 	for _, raw := range recs {
 		if isLimit && wa.collectedCount() >= wa.st.limitN {
 			break
 		}
 		if cfg.maxMemory > 0 && int64(len(raw)) > cfg.maxMemory {
-			return readCnt, emitCnt, ErrLimitExceeded
+			return readCnt, skipCnt, emitCnt, ErrLimitExceeded
 		}
-		readCnt++
 		if err := q.processOneJSONRecord(raw, stopStage, ec, cfg, out, &emitCnt, wa); err != nil {
-			if cfg.strict || err == ErrLimitExceeded {
-				return readCnt, emitCnt, err
+			if cfg.strict || !errors.Is(err, ErrSyntax) {
+				return readCnt, skipCnt, emitCnt, err
 			}
+			skipCnt++
+		} else {
+			readCnt++
 		}
 		if out != nil && cfg.maxMemory > 0 && int64(len(*out)) > cfg.maxMemory {
-			return readCnt, emitCnt, ErrLimitExceeded
+			return readCnt, skipCnt, emitCnt, ErrLimitExceeded
 		}
 	}
-	return readCnt, emitCnt, nil
+	return readCnt, skipCnt, emitCnt, nil
 }
 
 func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64, r io.Reader, fmtMode Format, headerMap map[string]int, headerNames []string, slotCols *[64]int32, maxCol int, w io.Writer, cfg *execConfig) error {
@@ -4086,7 +4163,7 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 		copy(carry, initCarry)
 		buf := make([]byte, chunkAlloc+(64<<10))
 		totalBytes := initBytes
-		var totalRead int64
+		var totalRead, totalSkip int64
 		eof := false
 		seq := int64(0)
 
@@ -4144,6 +4221,7 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 					}
 					totalBytes = tailStats.BytesRead
 					totalRead += tailStats.RecordsRead
+					totalSkip += tailStats.RecordsSkipped
 					break
 				}
 				chunk = cur[:cut]
@@ -4151,14 +4229,15 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 			}
 			limitAgg.beginShard(shardBase + seq)
 			seq++
-			var rd int64
+			var rd, sk int64
 			var err error
 			if fmtMode == FormatCSV || fmtMode == FormatTSV {
 				rd, _, err = q.processTabularShard(chunk, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, limitAgg)
 			} else {
-				rd, _, err = q.processJSONLShard(chunk, chunk, eof, redIdx, &ec, cfg, nil, limitAgg)
+				rd, sk, _, err = q.processJSONLShard(chunk, chunk, eof, redIdx, &ec, cfg, nil, limitAgg)
 			}
 			totalRead += rd
+			totalSkip += sk
 			var mlErr *multiLineJSONError
 			if errors.As(err, &mlErr) {
 				rem := make([]byte, len(chunk[mlErr.relOff:])+len(carry))
@@ -4176,6 +4255,7 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 				}
 				totalBytes = tailStats.BytesRead
 				totalRead += tailStats.RecordsRead
+				totalSkip += tailStats.RecordsSkipped
 				break
 			}
 			if err != nil {
@@ -4185,6 +4265,7 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 		if cfg.stats != nil {
 			cfg.stats.BytesRead = totalBytes
 			cfg.stats.RecordsRead += totalRead
+			cfg.stats.RecordsSkipped += totalSkip
 		}
 		return q.commitOrFinishReducer(redIdx, []*workerAgg{limitAgg}, seq, w, cfg)
 	}
@@ -4366,7 +4447,7 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 		}
 	}()
 
-	var totalRead atomic.Int64
+	var totalRead, totalSkip atomic.Int64
 
 	// Reducer path: exactly O(workers) persistent workerAggs across the entire stream (zero allAggs leak!).
 	if redIdx >= 0 {
@@ -4393,17 +4474,18 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 						}
 					}
 					wa.beginShard(shardBase + task.seq)
-					var rd int64
+					var rd, sk int64
 					var err error
 					if fmtMode == FormatCSV || fmtMode == FormatTSV {
 						rd, _, err = q.processTabularShard(task.data, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, wa)
 					} else {
-						rd, _, err = q.processJSONLShard(task.data, task.data, true, redIdx, &ec, cfg, nil, wa)
+						rd, sk, _, err = q.processJSONLShard(task.data, task.data, true, redIdx, &ec, cfg, nil, wa)
 						var mlErr *multiLineJSONError
 						if errors.As(err, &mlErr) {
-							var rd2 int64
-							rd2, _, err = q.processSelfContainedMultiLineTail(task.data[mlErr.relOff:], redIdx, &ec, cfg, nil, wa)
+							var rd2, sk2 int64
+							rd2, sk2, _, err = q.processSelfContainedMultiLineTail(task.data[mlErr.relOff:], redIdx, &ec, cfg, nil, wa)
 							rd += rd2
+							sk += sk2
 						}
 					}
 					returnBuf(task.rawBuf)
@@ -4413,6 +4495,9 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 						continue
 					}
 					totalRead.Add(rd)
+					if sk > 0 {
+						totalSkip.Add(sk)
+					}
 				}
 			}(wIdx)
 		}
@@ -4450,11 +4535,13 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 			}
 			totalBytesAtomic.Store(tailStats.BytesRead)
 			totalRead.Add(tailStats.RecordsRead)
+			totalSkip.Add(tailStats.RecordsSkipped)
 			aggs = append(aggs, tailAgg)
 		}
 		if cfg.stats != nil {
 			cfg.stats.BytesRead = totalBytesAtomic.Load()
 			cfg.stats.RecordsRead += totalRead.Load()
+			cfg.stats.RecordsSkipped += totalSkip.Load()
 		}
 		return q.commitOrFinishReducer(redIdx, aggs, numStreamShards, w, cfg)
 	}
@@ -4481,17 +4568,18 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 				case sem <- struct{}{}:
 				}
 				bp, buf := getOutBuf(cfg.maxMemory)
-				var rd, em int64
+				var rd, sk, em int64
 				var err error
 				if fmtMode == FormatCSV || fmtMode == FormatTSV {
 					rd, em, err = q.processTabularShard(task.data, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, len(q.stages), &ec, &colBuf, cfg, &buf, nil)
 				} else {
-					rd, em, err = q.processJSONLShard(task.data, task.data, true, len(q.stages), &ec, cfg, &buf, nil)
+					rd, sk, em, err = q.processJSONLShard(task.data, task.data, true, len(q.stages), &ec, cfg, &buf, nil)
 					var mlErr *multiLineJSONError
 					if errors.As(err, &mlErr) {
-						var rd2, em2 int64
-						rd2, em2, err = q.processSelfContainedMultiLineTail(task.data[mlErr.relOff:], len(q.stages), &ec, cfg, &buf, nil)
+						var rd2, sk2, em2 int64
+						rd2, sk2, em2, err = q.processSelfContainedMultiLineTail(task.data[mlErr.relOff:], len(q.stages), &ec, cfg, &buf, nil)
 						rd += rd2
+						sk += sk2
 						em += em2
 					}
 				}
@@ -4501,7 +4589,7 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 				}
 				*bp = buf
 				select {
-				case resCh <- chunkResult{idx: task.seq, bufPtr: bp, read: rd, emitted: em, err: err}:
+				case resCh <- chunkResult{idx: task.seq, bufPtr: bp, read: rd, skipped: sk, emitted: em, err: err}:
 				case <-ctx.Done():
 					putOutBuf(bp, buf)
 					<-sem
@@ -4536,6 +4624,9 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 			out := *cur.bufPtr
 			if retErr == nil {
 				totalRead.Add(cur.read)
+				if cur.skipped > 0 {
+					totalSkip.Add(cur.skipped)
+				}
 				totalEmitted += cur.emitted
 				if len(out) > 0 {
 					if _, werr := w.Write(out); werr != nil {
@@ -4575,11 +4666,13 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 		}
 		totalBytesAtomic.Store(tailStats.BytesRead)
 		totalRead.Add(tailStats.RecordsRead)
+		totalSkip.Add(tailStats.RecordsSkipped)
 		totalEmitted += tailStats.RecordsEmitted
 	}
 	if cfg.stats != nil {
 		cfg.stats.BytesRead = totalBytesAtomic.Load()
 		cfg.stats.RecordsRead += totalRead.Load()
+		cfg.stats.RecordsSkipped += totalSkip.Load()
 		cfg.stats.RecordsEmitted += totalEmitted
 	}
 	return nil

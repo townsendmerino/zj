@@ -116,8 +116,6 @@ func TestReproReducersTreatSeveralFilesAsOneStream(t *testing.T) {
 // and --stats should account for them. The second check accepts any wording that uses one of
 // the words skipped, malformed, invalid or dropped.
 func TestReproSkippedRecordsAreReported(t *testing.T) {
-	reviewRepro(t, "zj-4")
-
 	path := reproWrite(t, t.TempDir(), "train.jsonl",
 		`{"step":1,"loss":0.5}`+"\n"+
 			`{"step":2,"loss":NaN}`+"\n"+

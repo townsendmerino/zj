@@ -595,9 +595,15 @@ func TestPostOptAuditRegressions(t *testing.T) {
 		if cErr != nil || string(cOut) != "2\n" {
 			t.Fatalf("zj --json got err=%v out=%q, want 2", cErr, cOut)
 		}
-		cOut2, cErr2 := exec.Command(bin, "--jsonl", `.`, prettyFile).CombinedOutput()
+		cmd2 := exec.Command(bin, "--jsonl", `.`, prettyFile)
+		var stderr2 bytes.Buffer
+		cmd2.Stderr = &stderr2
+		cOut2, cErr2 := cmd2.Output()
 		if cErr2 != nil || len(cOut2) != 0 {
-			t.Fatalf("zj --jsonl emitted phantom output: err=%v out=%q", cErr2, cOut2)
+			t.Fatalf("zj --jsonl emitted phantom stdout: err=%v stdout=%q stderr=%q", cErr2, cOut2, stderr2.String())
+		}
+		if !strings.Contains(stderr2.String(), "skipped 4 malformed records") {
+			t.Fatalf("zj --jsonl expected skipped-records notice on stderr, got %q", stderr2.String())
 		}
 
 		// 2c: FormatAuto mid-file multi-line pretty JSON after > 2.3 MiB of single-line JSONL (past both 64 KiB peek and 2 MiB stream chunk!):

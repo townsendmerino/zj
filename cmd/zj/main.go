@@ -243,9 +243,15 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if dt > 0 {
 			mbps = (float64(totalStats.BytesRead) / (1024 * 1024)) / dt.Seconds()
 		}
-		fmt.Fprintf(stderr, "zj: %d records -> %d out | %.2f MiB in %s (%.1f MiB/s, workers=%d, simd=%v)\n",
-			totalStats.RecordsRead, totalStats.RecordsEmitted,
+		fmt.Fprintf(stderr, "zj: %d records -> %d out (%d skipped) | %.2f MiB in %s (%.1f MiB/s, workers=%d, simd=%v)\n",
+			totalStats.RecordsRead, totalStats.RecordsEmitted, totalStats.RecordsSkipped,
 			float64(totalStats.BytesRead)/(1024*1024), dt.Round(100*time.Microsecond), mbps, workers, zj.SIMDEnabled())
+	} else if totalStats.RecordsSkipped > 0 {
+		if totalStats.RecordsSkipped == 1 {
+			fmt.Fprintln(stderr, "zj: skipped 1 malformed record (use --strict to fail)")
+		} else {
+			fmt.Fprintf(stderr, "zj: skipped %d malformed records (use --strict to fail)\n", totalStats.RecordsSkipped)
+		}
 	}
 	return 0
 }
@@ -377,6 +383,7 @@ func inferFileFormat(path string) zj.Format {
 func addStats(dst, src *zj.Stats) {
 	dst.BytesRead += src.BytesRead
 	dst.RecordsRead += src.RecordsRead
+	dst.RecordsSkipped += src.RecordsSkipped
 	dst.RecordsEmitted += src.RecordsEmitted
 }
 
