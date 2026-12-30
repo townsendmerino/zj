@@ -3,11 +3,14 @@ package zj
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 type rootTableEntry struct {
@@ -94,6 +97,7 @@ const (
 	exprPath
 	exprPipe
 	exprBinary
+	exprNeg
 	exprNot
 	exprCall1
 	exprObject
@@ -232,7 +236,7 @@ func exprEqual(a, b *exprNode) bool {
 		return slices.Equal(a.steps, b.steps)
 	case exprPipe, exprBinary:
 		return exprEqual(a.left, b.left) && exprEqual(a.right, b.right)
-	case exprNot, exprCall1:
+	case exprNeg, exprNot, exprCall1:
 		return a.fnName == b.fnName && exprEqual(a.arg, b.arg)
 	case exprObject:
 		if len(a.obj) != len(b.obj) {
@@ -626,13 +630,17 @@ func collectPureRootSlotMask(n *exprNode) (uint64, bool) {
 			}
 		}
 		return uint64(1) << uint(n.rootSlot), true
+	case exprNeg:
+		return collectPureRootSlotMask(n.arg)
 	case exprNot:
 		if n.arg == nil {
 			return 0, false
 		}
 		return collectPureRootSlotMask(n.arg)
 	case exprCall1:
-		if n.fnCode == fnHas || n.fnCode == fnKeys || (n.arg == nil && (n.fnCode == fnLength || n.fnCode == fnType || n.fnCode == fnToNumber || n.fnCode == fnToString)) {
+		if n.fnCode == fnHas || n.fnCode == fnKeys ||
+			n.fnCode == fnContains || n.fnCode == fnStartsWith || n.fnCode == fnEndsWith ||
+			(n.arg == nil && (n.fnCode == fnLength || n.fnCode == fnType || n.fnCode == fnToNumber || n.fnCode == fnToString)) {
 			return 0, false
 		}
 		return collectPureRootSlotMask(n.arg)
@@ -725,12 +733,40 @@ func lexQuery(s string) ([]token, error) {
 				if s[i] == '\\' && i+1 < len(s) {
 					i++
 					switch s[i] {
+					case 'b':
+						sb.WriteByte('\b')
+					case 'f':
+						sb.WriteByte('\f')
 					case 'n':
 						sb.WriteByte('\n')
 					case 'r':
 						sb.WriteByte('\r')
 					case 't':
 						sb.WriteByte('\t')
+					case 'u':
+						if i+4 >= len(s) {
+							return nil, fmt.Errorf("%w: invalid \\u escape in query string", ErrSyntax)
+						}
+						r1, ok := parseHex4([]byte(s[i+1 : i+5]))
+						if !ok {
+							return nil, fmt.Errorf("%w: invalid \\u escape in query string", ErrSyntax)
+						}
+						i += 4
+						if utf16.IsSurrogate(r1) {
+							if i+6 < len(s) && s[i+1] == '\\' && s[i+2] == 'u' {
+								if r2, ok2 := parseHex4([]byte(s[i+3 : i+7])); ok2 {
+									if comb := utf16.DecodeRune(r1, r2); comb != utf8.RuneError {
+										sb.WriteRune(comb)
+										i += 6
+										i++
+										continue
+									}
+								}
+							}
+							sb.WriteRune(utf8.RuneError)
+						} else {
+							sb.WriteRune(r1)
+						}
 					default:
 						sb.WriteByte(s[i])
 					}
@@ -784,7 +820,8 @@ func lexQuery(s string) ([]token, error) {
 			}
 			if c == '-' {
 				prevIsVal := len(out) > 0 && (out[len(out)-1].typ == tokIdent || out[len(out)-1].typ == tokNumber ||
-					out[len(out)-1].typ == tokString || out[len(out)-1].typ == tokRParen || out[len(out)-1].typ == tokRBrack || out[len(out)-1].typ == tokDollarCol)
+					out[len(out)-1].typ == tokString || out[len(out)-1].typ == tokRParen || out[len(out)-1].typ == tokRBrack ||
+					out[len(out)-1].typ == tokRBrace || out[len(out)-1].typ == tokDot || out[len(out)-1].typ == tokDollarCol)
 				if !prevIsVal && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
 					j := i + 1
 					for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == '.' || s[j] == 'e' || s[j] == 'E' || s[j] == '+' || s[j] == '-') {
@@ -819,7 +856,7 @@ func lexQuery(s string) ([]token, error) {
 					j++
 				}
 				ident := s[i:j]
-				if ident == "and" || ident == "or" {
+				if (ident == "and" || ident == "or") && !(len(out) > 0 && out[len(out)-1].typ == tokDot) {
 					out = append(out, token{typ: tokOp, val: ident})
 				} else {
 					out = append(out, token{typ: tokIdent, val: ident})
@@ -1074,24 +1111,46 @@ func (p *qParser) parseStage() (stage, []stage, error) {
 			return stage{kind: stageAgg, aggSpecs: specs}, nil, nil
 		}
 	}
-	if e.kind == exprPath {
-		for idx, stp := range e.steps {
-			if stp.isIter {
-				var stages []stage
-				if idx > 0 {
-					prefix := &exprNode{kind: exprPath, steps: slices.Clone(e.steps[:idx]), rootSlot: -1}
-					stages = append(stages, stage{kind: stageExpr, expr: prefix})
-				}
-				stages = append(stages, stage{kind: stageIter})
-				if idx+1 < len(e.steps) {
-					suffix := &exprNode{kind: exprPath, steps: slices.Clone(e.steps[idx+1:]), rootSlot: -1}
-					stages = append(stages, stage{kind: stageExpr, expr: suffix})
-				}
-				return stages[0], stages[1:], nil
-			}
-		}
+	if e.kind == exprPath && pathHasIter(e.steps) {
+		stages := splitIterPathStages(e.steps)
+		return stages[0], stages[1:], nil
+	}
+	if e.kind == exprPipe && e.right != nil && e.right.kind == exprPath && pathHasIter(e.right.steps) {
+		stages := make([]stage, 0, 4)
+		stages = append(stages, stage{kind: stageExpr, expr: e.left})
+		stages = append(stages, splitIterPathStages(e.right.steps)...)
+		return stages[0], stages[1:], nil
 	}
 	return stage{kind: stageExpr, expr: e}, nil, nil
+}
+
+func pathHasIter(steps []pathStep) bool {
+	for _, stp := range steps {
+		if stp.isIter {
+			return true
+		}
+	}
+	return false
+}
+
+func splitIterPathStages(steps []pathStep) []stage {
+	var stages []stage
+	segStart := 0
+	for i, stp := range steps {
+		if stp.isIter {
+			if i > segStart {
+				seg := &exprNode{kind: exprPath, steps: slices.Clone(steps[segStart:i]), rootSlot: -1}
+				stages = append(stages, stage{kind: stageExpr, expr: seg})
+			}
+			stages = append(stages, stage{kind: stageIter})
+			segStart = i + 1
+		}
+	}
+	if segStart < len(steps) {
+		seg := &exprNode{kind: exprPath, steps: slices.Clone(steps[segStart:]), rootSlot: -1}
+		stages = append(stages, stage{kind: stageExpr, expr: seg})
+	}
+	return stages
 }
 
 func tryExtractGroupAggObject(objNode *exprNode, groupKeyExpr *exprNode) ([]aggFieldSpec, bool) {
@@ -1139,7 +1198,7 @@ func (p *qParser) parsePipeOrExpr() (*exprNode, error) {
 }
 
 func (p *qParser) parseExpr(minPrec int) (*exprNode, error) {
-	lhs, err := p.parsePrimary()
+	lhs, err := p.parseUnary()
 	if err != nil {
 		return nil, err
 	}
@@ -1160,6 +1219,62 @@ func (p *qParser) parseExpr(minPrec int) (*exprNode, error) {
 		lhs = &exprNode{kind: exprBinary, opCode: code, op: t.val, left: lhs, right: rhs, rootSlot: -1}
 	}
 	return lhs, nil
+}
+
+func (p *qParser) parseUnary() (*exprNode, error) {
+	if t := p.peek(); t.typ == tokOp && t.val == "-" {
+		p.next()
+		operand, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		if operand.kind == exprLiteral && operand.lit.kind == KindNumber {
+			nf := -operand.lit.num
+			nd := &exprNode{
+				kind:     exprLiteral,
+				lit:      FloatValue(nf),
+				rootSlot: -1,
+			}
+			if operand.hasLitInt && operand.litInt != math.MinInt64 && !(nf == 0 && math.Signbit(nf)) {
+				nd.litInt = -operand.litInt
+				nd.hasLitInt = true
+			}
+			return nd, nil
+		}
+		return &exprNode{kind: exprNeg, arg: operand, rootSlot: -1}, nil
+	}
+	return p.parsePostfix()
+}
+
+func (p *qParser) parsePostfix() (*exprNode, error) {
+	expr, err := p.parsePrimary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		if p.peek().typ == tokDot {
+			rhs, err := p.parsePath()
+			if err != nil {
+				return nil, err
+			}
+			if rhs.kind == exprIdentity {
+				return nil, fmt.Errorf("%w: expected field name after '.'", ErrSyntax)
+			}
+			expr = &exprNode{kind: exprPipe, left: expr, right: rhs, rootSlot: -1}
+			continue
+		}
+		if p.peek().typ == tokLBrack {
+			steps, err := p.parsePathSteps(false)
+			if err != nil {
+				return nil, err
+			}
+			rhs := &exprNode{kind: exprPath, steps: steps, rootSlot: -1}
+			expr = &exprNode{kind: exprPipe, left: expr, right: rhs, rootSlot: -1}
+			continue
+		}
+		break
+	}
+	return expr, nil
 }
 
 func (p *qParser) parsePrimary() (*exprNode, error) {
@@ -1184,7 +1299,15 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 		p.next()
 		f, err := strconv.ParseFloat(t.val, 64)
 		if err != nil {
-			return nil, fmt.Errorf("%w: invalid number %q", ErrSyntax, t.val)
+			if errors.Is(err, strconv.ErrRange) {
+				if math.IsInf(f, 1) {
+					f = math.MaxFloat64
+				} else if math.IsInf(f, -1) {
+					f = -math.MaxFloat64
+				}
+			} else {
+				return nil, fmt.Errorf("%w: invalid number %q", ErrSyntax, t.val)
+			}
 		}
 		rawB := []byte(t.val)
 		nd := &exprNode{
@@ -1192,7 +1315,7 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 			lit:      Value{kind: KindNumber, raw: rawB, num: f, hasNum: true},
 			rootSlot: -1,
 		}
-		if iv, okI := parsePureInt64(rawB); okI {
+		if iv, okI := parsePureInt64(rawB); okI && !(f == 0 && math.Signbit(f)) {
 			nd.litInt = iv
 			nd.hasLitInt = true
 		}
@@ -1244,7 +1367,7 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 			if nextTyp == tokEOF || nextTyp == tokPipe || nextTyp == tokRParen || nextTyp == tokRBrack || nextTyp == tokRBrace || nextTyp == tokComma || nextTyp == tokOp {
 				return &exprNode{kind: exprNot, arg: nil, rootSlot: -1}, nil
 			}
-			arg, err := p.parsePrimary()
+			arg, err := p.parsePostfix()
 			if err != nil {
 				return nil, err
 			}
@@ -1274,11 +1397,22 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 
 func (p *qParser) parsePath() (*exprNode, error) {
 	p.next()
-	var steps []pathStep
+	steps, err := p.parsePathSteps(true)
+	if err != nil {
+		return nil, err
+	}
+	if len(steps) == 0 {
+		return &exprNode{kind: exprIdentity, rootSlot: -1}, nil
+	}
+	return &exprNode{kind: exprPath, steps: steps, rootSlot: -1}, nil
+}
 
+func (p *qParser) parsePathSteps(allowLeadingField bool) ([]pathStep, error) {
+	var steps []pathStep
+	first := true
 	for {
 		t := p.peek()
-		if t.typ == tokIdent || t.typ == tokString || (t.typ == tokOp && (t.val == "and" || t.val == "or")) {
+		if (allowLeadingField || !first) && (t.typ == tokIdent || t.typ == tokString || (t.typ == tokOp && (t.val == "and" || t.val == "or"))) {
 			p.next()
 			steps = append(steps, pathStep{key: t.val})
 		} else if t.typ == tokLBrack {
@@ -1292,22 +1426,28 @@ func (p *qParser) parsePath() (*exprNode, error) {
 					return nil, fmt.Errorf("%w: expected ']'", ErrSyntax)
 				}
 				steps = append(steps, pathStep{key: st.val})
-			} else if p.peek().typ == tokNumber {
+			} else if p.peek().typ == tokNumber || (p.peek().typ == tokOp && p.peek().val == "-") {
+				sign := 1
+				if p.peek().typ == tokOp {
+					p.next()
+					sign = -1
+				}
 				nt := p.next()
 				idx, err := strconv.Atoi(nt.val)
-				if err != nil {
+				if nt.typ != tokNumber || err != nil {
 					return nil, fmt.Errorf("%w: invalid array index %q", ErrSyntax, nt.val)
 				}
 				if p.next().typ != tokRBrack {
 					return nil, fmt.Errorf("%w: expected ']'", ErrSyntax)
 				}
-				steps = append(steps, pathStep{idx: idx, isIndex: true})
+				steps = append(steps, pathStep{idx: sign * idx, isIndex: true})
 			} else {
 				return nil, fmt.Errorf("%w: invalid bracket accessor %q", ErrSyntax, p.peek().val)
 			}
 		} else {
 			break
 		}
+		first = false
 
 		if p.peek().typ == tokDot {
 			p.next()
@@ -1322,11 +1462,7 @@ func (p *qParser) parsePath() (*exprNode, error) {
 		}
 		break
 	}
-
-	if len(steps) == 0 {
-		return &exprNode{kind: exprIdentity, rootSlot: -1}, nil
-	}
-	return &exprNode{kind: exprPath, steps: steps, rootSlot: -1}, nil
+	return steps, nil
 }
 
 func (p *qParser) parseObjectExpr() (*exprNode, error) {
@@ -1603,6 +1739,12 @@ func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
 		ec.csvSlotCols = savedSlotCols
 		ec.csvHeaderIdx = savedHdr
 		return res
+	case exprNeg:
+		v := evalNode(n.arg, cur, ec)
+		if f, ok := v.Float64(); ok {
+			return FloatValue(-f)
+		}
+		return NullValue()
 	case exprNot:
 		if n.arg == nil {
 			return BoolValue(!cur.Truthy())
@@ -1735,9 +1877,10 @@ func evalBuiltinCall(fn builtinFn, arg *exprNode, cur Value, ec *evalCtx) Value 
 			ForEachArrayElem(t.raw, func(_ Value) bool { cnt++; return true })
 			return FloatValue(float64(cnt))
 		case KindObject:
-			cnt := 0
-			ForEachObjectMember(t.raw, func(_ []byte, _ bool, _ Value) bool { cnt++; return true })
-			return FloatValue(float64(cnt))
+			var stackM [16]objMember
+			var scratchK [256]byte
+			members := collectUniqueObjectMembers(t.raw, stackM[:0], scratchK[:0])
+			return FloatValue(float64(len(members)))
 		case KindNumber:
 			if f, ok := t.Float64(); ok {
 				return FloatValue(math.Abs(f))
@@ -1774,6 +1917,7 @@ func evalBuiltinCall(fn builtinFn, arg *exprNode, cur Value, ec *evalCtx) Value 
 			return true
 		})
 		slices.Sort(keys)
+		keys = slices.Compact(keys)
 		var out []byte
 		out = append(out, '[')
 		for i, k := range keys {
@@ -1804,31 +1948,34 @@ func evalBuiltinCall(fn builtinFn, arg *exprNode, cur Value, ec *evalCtx) Value 
 		return BoolValue(false)
 
 	case fnContains, fnStartsWith, fnEndsWith:
-		if arg == nil || cur.kind != KindString {
+		if arg == nil {
 			return BoolValue(false)
 		}
 		av := evalNode(arg, cur, ec)
-		if av.kind != KindString {
-			return BoolValue(false)
+		if cur.kind == KindString && av.kind == KindString {
+			s1 := cur.raw
+			var b1 [128]byte
+			if cur.hasEsc {
+				s1, _ = cur.StringBytes(b1[:0])
+			}
+			s2 := av.raw
+			var b2 [128]byte
+			if av.hasEsc {
+				s2, _ = av.StringBytes(b2[:0])
+			}
+			switch fn {
+			case fnContains:
+				return BoolValue(bytes.Contains(s1, s2))
+			case fnStartsWith:
+				return BoolValue(bytes.HasPrefix(s1, s2))
+			default:
+				return BoolValue(bytes.HasSuffix(s1, s2))
+			}
 		}
-		s1 := cur.raw
-		var b1 [128]byte
-		if cur.hasEsc {
-			s1, _ = cur.StringBytes(b1[:0])
+		if fn == fnContains {
+			return BoolValue(valueContains(cur, av))
 		}
-		s2 := av.raw
-		var b2 [128]byte
-		if av.hasEsc {
-			s2, _ = av.StringBytes(b2[:0])
-		}
-		switch fn {
-		case fnContains:
-			return BoolValue(bytes.Contains(s1, s2))
-		case fnStartsWith:
-			return BoolValue(bytes.HasPrefix(s1, s2))
-		default:
-			return BoolValue(bytes.HasSuffix(s1, s2))
-		}
+		return BoolValue(false)
 
 	case fnToNumber:
 		t := cur
@@ -1906,8 +2053,174 @@ func compareValues(a, b Value) int {
 		b1, _ := a.StringBytes(s1[:0])
 		b2, _ := b.StringBytes(s2[:0])
 		return bytes.Compare(b1, b2)
+	case KindArray:
+		return compareArrays(a.raw, b.raw)
+	case KindObject:
+		return compareObjects(a.raw, b.raw)
 	default:
 		return bytes.Compare(a.AppendJSON(nil), b.AppendJSON(nil))
+	}
+}
+
+type objMember struct {
+	key []byte
+	val Value
+}
+
+// collectUniqueObjectMembers extracts top-level (unescapedKey, Value) pairs from objBytes with
+// jq's last-duplicate-key-wins semantics (preserving first-seen key order), using caller stack buffers.
+func collectUniqueObjectMembers(objBytes []byte, dst []objMember, keyScratch []byte) []objMember {
+	hasDupCheck := true
+	ForEachObjectMember(objBytes, func(k []byte, esc bool, v Value) bool {
+		kb := k
+		if esc {
+			off := len(keyScratch)
+			var uTmp [128]byte
+			u, ok := unescapeJSONString(k, uTmp[:0])
+			if !ok {
+				u = k
+			}
+			keyScratch = append(keyScratch, u...)
+			kb = keyScratch[off:]
+		}
+		if hasDupCheck {
+			for i := range dst {
+				if bytes.Equal(dst[i].key, kb) {
+					dst[i].val = v
+					return true
+				}
+			}
+		}
+		dst = append(dst, objMember{key: kb, val: v})
+		return true
+	})
+	return dst
+}
+
+func forEachUniqueObjectValue(objBytes []byte, fn func(Value) bool) bool {
+	var stackM [16]objMember
+	var scratchK [256]byte
+	members := collectUniqueObjectMembers(objBytes, stackM[:0], scratchK[:0])
+	for i := range members {
+		if !fn(members[i].val) {
+			return true
+		}
+	}
+	return true
+}
+
+func compareArrays(rawA, rawB []byte) int {
+	posA := skipWS(rawA, 0)
+	posB := skipWS(rawB, 0)
+	if posA >= len(rawA) || rawA[posA] != '[' || posB >= len(rawB) || rawB[posB] != '[' {
+		return bytes.Compare(rawA, rawB)
+	}
+	posA = skipWS(rawA, posA+1)
+	posB = skipWS(rawB, posB+1)
+	endA := posA >= len(rawA) || rawA[posA] == ']'
+	endB := posB >= len(rawB) || rawB[posB] == ']'
+	for !endA && !endB {
+		vA, nxtA, okA := parseAt(rawA, posA)
+		vB, nxtB, okB := parseAt(rawB, posB)
+		if !okA || !okB {
+			return bytes.Compare(rawA, rawB)
+		}
+		if c := compareValues(vA, vB); c != 0 {
+			return c
+		}
+		posA = skipWS(rawA, nxtA)
+		posB = skipWS(rawB, nxtB)
+		endA = posA >= len(rawA) || rawA[posA] == ']'
+		endB = posB >= len(rawB) || rawB[posB] == ']'
+		if !endA && rawA[posA] == ',' {
+			posA = skipWS(rawA, posA+1)
+		}
+		if !endB && rawB[posB] == ',' {
+			posB = skipWS(rawB, posB+1)
+		}
+	}
+	if endA && endB {
+		return 0
+	}
+	if endA {
+		return -1
+	}
+	return 1
+}
+
+func compareObjects(rawA, rawB []byte) int {
+	var stackA, stackB [16]objMember
+	var scratchA, scratchB [256]byte
+	mA := collectUniqueObjectMembers(rawA, stackA[:0], scratchA[:0])
+	mB := collectUniqueObjectMembers(rawB, stackB[:0], scratchB[:0])
+	slices.SortFunc(mA, func(x, y objMember) int { return bytes.Compare(x.key, y.key) })
+	slices.SortFunc(mB, func(x, y objMember) int { return bytes.Compare(x.key, y.key) })
+
+	minLen := min(len(mA), len(mB))
+	for i := range minLen {
+		if c := bytes.Compare(mA[i].key, mB[i].key); c != 0 {
+			return c
+		}
+	}
+	if len(mA) != len(mB) {
+		return cmp.Compare(len(mA), len(mB))
+	}
+	for i := range mA {
+		if c := compareValues(mA[i].val, mB[i].val); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+func valueContains(a, b Value) bool {
+	if a.IsNull() && b.IsNull() {
+		return true
+	}
+	if (a.kind == KindNumber || (a.kind == KindString && a.isCSV)) &&
+		(b.kind == KindNumber || (b.kind == KindString && b.isCSV)) {
+		return valuesEqual(a, b)
+	}
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case KindString:
+		var b1, b2 [128]byte
+		s1, _ := a.StringBytes(b1[:0])
+		s2, _ := b.StringBytes(b2[:0])
+		return bytes.Contains(s1, s2)
+	case KindArray:
+		allFound := true
+		ForEachArrayElem(b.raw, func(eb Value) bool {
+			found := false
+			ForEachArrayElem(a.raw, func(ea Value) bool {
+				if valueContains(ea, eb) {
+					found = true
+					return false
+				}
+				return true
+			})
+			if !found {
+				allFound = false
+				return false
+			}
+			return true
+		})
+		return allFound
+	case KindObject:
+		var stackB [16]objMember
+		var scratchB [256]byte
+		mB := collectUniqueObjectMembers(b.raw, stackB[:0], scratchB[:0])
+		for i := range mB {
+			va, exists := LookupObjectKey(a.raw, string(mB[i].key))
+			if !exists || !valueContains(va, mB[i].val) {
+				return false
+			}
+		}
+		return true
+	default:
+		return valuesEqual(a, b)
 	}
 }
 
@@ -1939,10 +2252,23 @@ func valuesEqual(a, b Value) bool {
 	return compareValues(a, b) == 0
 }
 
+func clampArithFloat(f float64) Value {
+	if math.IsInf(f, 0) {
+		if f < 0 {
+			return FloatValue(-math.MaxFloat64)
+		}
+		return FloatValue(math.MaxFloat64)
+	}
+	return FloatValue(f)
+}
+
 func evalBinaryArith(op binOp, a, b Value, ec *evalCtx) Value {
 	switch op {
 	case opAdd:
 		if a.IsNull() {
+			if b.IsNull() {
+				return NullValue()
+			}
 			return b
 		}
 		if b.IsNull() {
@@ -1957,10 +2283,66 @@ func evalBinaryArith(op binOp, a, b Value, ec *evalCtx) Value {
 			ec.scratch = append(ec.scratch, b2...)
 			return SyntheticStringValue(ec.scratch[off:len(ec.scratch)])
 		}
+		if a.kind == KindArray && b.kind == KindArray {
+			var tmp [256]byte
+			out := append(tmp[:0], '[')
+			first := true
+			ForEachArrayElem(a.raw, func(el Value) bool {
+				if !first {
+					out = append(out, ',')
+				}
+				first = false
+				out = el.AppendJSON(out)
+				return true
+			})
+			ForEachArrayElem(b.raw, func(el Value) bool {
+				if !first {
+					out = append(out, ',')
+				}
+				first = false
+				out = el.AppendJSON(out)
+				return true
+			})
+			out = append(out, ']')
+			return compactArrayValue(ec.allocScratch(out))
+		}
+		if a.kind == KindObject && b.kind == KindObject {
+			var stackM [16]objMember
+			var scratchK [256]byte
+			members := collectUniqueObjectMembers(a.raw, stackM[:0], scratchK[:0])
+			var stackB [16]objMember
+			var scratchB [256]byte
+			mB := collectUniqueObjectMembers(b.raw, stackB[:0], scratchB[:0])
+			for _, mb := range mB {
+				updated := false
+				for i := range members {
+					if bytes.Equal(members[i].key, mb.key) {
+						members[i].val = mb.val
+						updated = true
+						break
+					}
+				}
+				if !updated {
+					members = append(members, mb)
+				}
+			}
+			var tmp [256]byte
+			out := append(tmp[:0], '{')
+			for i, m := range members {
+				if i > 0 {
+					out = append(out, ',')
+				}
+				out = appendQuotedJSONString(out, m.key)
+				out = append(out, ':')
+				out = m.val.AppendJSON(out)
+			}
+			out = append(out, '}')
+			return compactObjectValue(ec.allocScratch(out))
+		}
 		fa, okA := a.Float64()
 		fb, okB := b.Float64()
 		if okA && okB {
-			return FloatValue(fa + fb)
+			return clampArithFloat(fa + fb)
 		}
 	case opSub, opMul, opDiv:
 		fa, okA := a.Float64()
@@ -1968,14 +2350,14 @@ func evalBinaryArith(op binOp, a, b Value, ec *evalCtx) Value {
 		if okA && okB {
 			switch op {
 			case opSub:
-				return FloatValue(fa - fb)
+				return clampArithFloat(fa - fb)
 			case opMul:
-				return FloatValue(fa * fb)
+				return clampArithFloat(fa * fb)
 			case opDiv:
 				if fb == 0 {
 					return NullValue()
 				}
-				return FloatValue(fa / fb)
+				return clampArithFloat(fa / fb)
 			}
 		}
 	}

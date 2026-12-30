@@ -311,6 +311,9 @@ func slicesClone(s []zj.Option) []zj.Option {
 }
 
 func reportErr(stderr io.Writer, err error) int {
+	if isBrokenPipe(err) {
+		return 0
+	}
 	if errors.Is(err, context.Canceled) {
 		return 130
 	}
@@ -354,10 +357,12 @@ Flags:
   -r, --raw-output       Output raw unquoted strings (jq -r)
   -c, --compact-output   Compact single-line JSON output (default true)
   -n, --null-input       Evaluate query once with null input (jq -n)
+      --json             Parse input as multi-line / concatenated JSON
+      --jsonl            Parse input as newline-delimited JSONL (NDJSON)
       --csv              Parse input as RFC-4180 CSV (header row enabled by default)
       --tsv              Parse input as TSV (header row enabled by default)
       --no-header        Treat row 1 of CSV/TSV as data ($1, $2, ...)
-      --strict           Fail on malformed JSON records instead of skipping
+      --strict           Fail on malformed JSON/CSV records instead of skipping
       --mmap             Use read-only memory mapping for large files (>= 8 MiB)
   -j, --jobs N           Worker goroutines (default GOMAXPROCS)
       --max-memory SIZE  Memory ceiling (e.g. 128M, 1G)

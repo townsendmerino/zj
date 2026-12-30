@@ -65,6 +65,13 @@ jobs:
           go build ./...
           go test ./...
 
+      - name: Benchmark smoke
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOEXPERIMENT: simd
+        run: go test -run='^$' -bench=. -benchtime=1x ./...
+
   race-and-cross:
     name: ubuntu / race · 32-bit · big-endian · fuzz · vulncheck
     runs-on: ubuntu-latest
@@ -92,12 +99,17 @@ jobs:
             GOOS="${pair%/*}" GOARCH="${pair#*/}" CGO_ENABLED=0 GOEXPERIMENT=simd go build -o /dev/null ./cmd/zj
           done
 
-      - name: Fuzz smoke (FuzzSIMDClassifier, FuzzQueryJSONL)
-        env:
-          GOEXPERIMENT: simd
+      - name: Fuzz smoke (portable SWAR & GOEXPERIMENT=simd)
         run: |
-          go test -run='^$' -fuzz='^FuzzSIMDClassifier$' -fuzztime=5s ./internal/simd
-          go test -run='^$' -fuzz='^FuzzQueryJSONL$' -fuzztime=5s .
+          CGO_ENABLED=0 go test -run='^$' -fuzz='^FuzzSIMDClassifier$' -fuzztime=5s ./internal/simd
+          CGO_ENABLED=0 go test -run='^$' -fuzz='^FuzzQueryJSONL$' -fuzztime=5s .
+          CGO_ENABLED=0 go test -run='^$' -fuzz='^FuzzDifferentialEngines$' -fuzztime=5s .
+          CGO_ENABLED=0 go test -run='^$' -fuzz='^FuzzCSVVsEncodingCSV$' -fuzztime=5s .
+          CGO_ENABLED=0 GOEXPERIMENT=simd go test -run='^$' -fuzz='^FuzzSIMDClassifier$' -fuzztime=5s ./internal/simd
+          CGO_ENABLED=0 GOEXPERIMENT=simd go test -run='^$' -fuzz='^FuzzQueryJSONL$' -fuzztime=5s .
+          CGO_ENABLED=0 GOEXPERIMENT=simd go test -run='^$' -fuzz='^FuzzDifferentialEngines$' -fuzztime=5s .
+          CGO_ENABLED=0 GOEXPERIMENT=simd go test -run='^$' -fuzz='^FuzzCSVVsEncodingCSV$' -fuzztime=5s .
+          go clean -fuzzcache
 
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

@@ -3,11 +3,16 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
 
 const mmapThreshold = 8 << 20 // 8 MiB
+
+func isBrokenPipe(err error) bool {
+	return errors.Is(err, syscall.EPIPE)
+}
 
 func tryMmapFile(f *os.File, size int64) ([]byte, func(), bool) {
 	if size < mmapThreshold || size > int64(int(^uint(0)>>1)) {

@@ -450,6 +450,9 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 				return ErrLimitExceeded
 			}
 			if len(firstRow) > 0 {
+				if cfg.strict && rfcQuotes && !validateStrictCSVRow(firstRow, delim) {
+					return fmt.Errorf("%w: malformed CSV header row", ErrSyntax)
+				}
 				cols := parseTabularCells(firstRow, delim, rfcQuotes, nil)
 				headerMap = make(map[string]int, len(cols))
 				headerNames = make([]string, len(cols))
@@ -983,7 +986,7 @@ const (
 	mlArrCommaOrEnd
 )
 
-const maxMultiLineProbeDepth = 256
+const maxMultiLineProbeDepth = 1024
 
 func skipWSTrackNL(b []byte, pos int, sawNL *bool) int {
 	for pos < len(b) {
@@ -1604,7 +1607,7 @@ func (q *Query) execJSONBytes(data []byte, w io.Writer, cfg *execConfig) error {
 }
 
 func skipHorizontalWS(b []byte, pos int) int {
-	for pos < len(b) && (b[pos] == ' ' || b[pos] == '\t') {
+	for pos < len(b) && (b[pos] == ' ' || b[pos] == '\t' || b[pos] == '\r') {
 		pos++
 	}
 	return pos
@@ -2574,7 +2577,7 @@ func (q *Query) processLineJSONValueAt(buf []byte, checkLineTail bool, stopStage
 		return 0, fmt.Errorf("%w: invalid JSON value", ErrSyntax)
 	}
 	if cfg.strict && val.kind == KindString {
-		if _, okS := validateStringSpan(buf, 0); !okS {
+		if !validStringValue(val) {
 			return 0, fmt.Errorf("%w: invalid JSON string escape or control character", ErrSyntax)
 		}
 	}
@@ -2645,9 +2648,12 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 	body := data
 
 	if cfg.csvHeader {
-		firstRow, rest := splitFirstTabularRow(data, delim, rfcQuotes)
+		firstRow, rest, headerClosed := splitFirstTabularRowState(data, delim, rfcQuotes)
 		if cfg.maxMemory > 0 && int64(len(firstRow)) > cfg.maxMemory {
 			return ErrLimitExceeded
+		}
+		if cfg.strict && rfcQuotes && (!headerClosed || !validateStrictCSVRow(firstRow, delim)) {
+			return fmt.Errorf("%w: malformed CSV header row", ErrSyntax)
 		}
 		if len(firstRow) > 0 {
 			var cols []Value
@@ -2905,12 +2911,17 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 }
 
 func splitFirstTabularRow(data []byte, delim byte, rfcQuotes bool) (row, rest []byte) {
+	row, rest, _ = splitFirstTabularRowState(data, delim, rfcQuotes)
+	return row, rest
+}
+
+func splitFirstTabularRowState(data []byte, delim byte, rfcQuotes bool) (row, rest []byte, closed bool) {
 	if !rfcQuotes {
 		nl := bytes.IndexByte(data, '\n')
 		if nl < 0 {
-			return bytes.TrimRight(data, "\r"), nil
+			return bytes.TrimRight(data, "\r"), nil, true
 		}
-		return bytes.TrimRight(data[:nl], "\r"), data[nl+1:]
+		return bytes.TrimRight(data[:nl], "\r"), data[nl+1:], true
 	}
 	var st simd.ScanState
 	i := 0
@@ -2921,7 +2932,7 @@ func splitFirstTabularRow(data []byte, delim byte, rfcQuotes bool) (row, rest []
 		_, _, nls := simd.ResolveCSVMasks(blk, cm, delim, &st)
 		if nls != 0 {
 			pos := i + bits.TrailingZeros64(nls)
-			return bytes.TrimRight(data[:pos], "\r"), data[pos+1:]
+			return bytes.TrimRight(data[:pos], "\r"), data[pos+1:], true
 		}
 		i += 64
 	}
@@ -2931,10 +2942,10 @@ func splitFirstTabularRow(data []byte, delim byte, rfcQuotes bool) (row, rest []
 		_, _, nls := simd.ResolveCSVMasks(tail, cm, delim, &st)
 		if nls != 0 {
 			pos := i + bits.TrailingZeros64(nls)
-			return bytes.TrimRight(data[:pos], "\r"), data[pos+1:]
+			return bytes.TrimRight(data[:pos], "\r"), data[pos+1:], true
 		}
 	}
-	return bytes.TrimRight(data, "\r"), nil
+	return bytes.TrimRight(data, "\r"), nil, st.PrevInString == 0
 }
 
 // cutTabularShardsSIMD partitions CSV/TSV bytes into ~targetChunk shards at unquoted record boundaries,
@@ -3087,6 +3098,68 @@ func parseTabularCells(row []byte, delim byte, rfcQuotes bool, dst []Value) []Va
 	return dst
 }
 
+func validateStrictCSVCell(raw []byte) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	if raw[0] != '"' {
+		return bytes.IndexByte(raw, '"') < 0
+	}
+	if len(raw) < 2 || raw[len(raw)-1] != '"' {
+		return false
+	}
+	inner := raw[1 : len(raw)-1]
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '"' {
+			if i+1 >= len(inner) || inner[i+1] != '"' {
+				return false
+			}
+			i++
+		}
+	}
+	return true
+}
+
+func validateStrictCSVRow(row []byte, delim byte) bool {
+	if len(row) == 0 || bytes.IndexByte(row, '"') < 0 {
+		return true
+	}
+	var st simd.ScanState
+	n := len(row)
+	cellStart := 0
+	i := 0
+	for i+64 <= n {
+		blk := row[i : i+64]
+		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
+		_, delims, _ := simd.ResolveCSVMasks(blk, cm, delim, &st)
+		for delims != 0 {
+			bit := bits.TrailingZeros64(delims)
+			dPos := i + bit
+			if !validateStrictCSVCell(row[cellStart:dPos]) {
+				return false
+			}
+			cellStart = dPos + 1
+			delims &^= uint64(1) << uint(bit)
+		}
+		i += 64
+	}
+	if i < n {
+		tail := row[i:]
+		cm := simd.ClassifyCSVTail(tail, delim)
+		_, delims, _ := simd.ResolveCSVMasks(tail, cm, delim, &st)
+		for delims != 0 {
+			bit := bits.TrailingZeros64(delims)
+			dPos := i + bit
+			if !validateStrictCSVCell(row[cellStart:dPos]) {
+				return false
+			}
+			cellStart = dPos + 1
+			delims &^= uint64(1) << uint(bit)
+		}
+	}
+	return st.PrevInString == 0 && validateStrictCSVCell(row[cellStart:])
+}
+
 func makeCSVCellValue(raw []byte) Value {
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 		inner := raw[1 : len(raw)-1]
@@ -3160,6 +3233,7 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 	cellStart := 0
 	i := 0
 	n := len(shard)
+	strictCSV := cfg.strict && rfcQuotes
 
 	finishRow := func(nlPos int) error {
 		rowEnd := nlPos
@@ -3175,8 +3249,12 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 		if cfg.maxMemory > 0 && int64(rowEnd-rowStart) > cfg.maxMemory {
 			return ErrLimitExceeded
 		}
+		lastRaw := shard[cellStart:rowEnd]
+		if strictCSV && !validateStrictCSVCell(lastRaw) {
+			return fmt.Errorf("%w: malformed CSV quoted field", ErrSyntax)
+		}
 		if maxCol >= 0 && len(cols) <= maxCol {
-			cols = append(cols, makeCSVCellValue(shard[cellStart:rowEnd]))
+			cols = append(cols, makeCSVCellValue(lastRaw))
 		}
 		readCnt++
 		rerr := q.evalOneTabularRow(cols, headerMap, headerNames, slotCols, stopStage, ec, cfg, out, &emitCnt, wa)
@@ -3194,7 +3272,7 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 		blk := shard[i : i+64]
 		cm := simd.ClassifyCSVBlock64((*[64]byte)(blk), delim)
 		_, delims, nls := simd.ResolveCSVMasks(blk, cm, delim, &st)
-		if maxCol < 0 {
+		if maxCol < 0 && !strictCSV {
 			for nls != 0 {
 				bit := bits.TrailingZeros64(nls)
 				nls &^= uint64(1) << uint(bit)
@@ -3217,8 +3295,13 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 			events &^= mask
 			pos := i + bit
 			if (delims & mask) != 0 {
-				if len(cols) <= maxCol {
-					cols = append(cols, makeCSVCellValue(shard[cellStart:pos]))
+				cellRaw := shard[cellStart:pos]
+				if strictCSV && !validateStrictCSVCell(cellRaw) {
+					*colBuf = cols
+					return readCnt, emitCnt, fmt.Errorf("%w: malformed CSV quoted field", ErrSyntax)
+				}
+				if maxCol >= 0 && len(cols) <= maxCol {
+					cols = append(cols, makeCSVCellValue(cellRaw))
 				}
 				cellStart = pos + 1
 			} else {
@@ -3239,7 +3322,7 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 		cm := simd.ClassifyCSVTail(tail, delim)
 		_, delims, nls := simd.ResolveCSVMasks(tail, cm, delim, &st)
 		events := delims | nls
-		if maxCol < 0 {
+		if maxCol < 0 && !strictCSV {
 			events = nls
 		}
 		for events != 0 {
@@ -3247,9 +3330,14 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 			mask := uint64(1) << uint(bit)
 			events &^= mask
 			pos := i + bit
-			if maxCol >= 0 && (delims&mask) != 0 {
-				if len(cols) <= maxCol {
-					cols = append(cols, makeCSVCellValue(shard[cellStart:pos]))
+			if (maxCol >= 0 || strictCSV) && (delims&mask) != 0 {
+				cellRaw := shard[cellStart:pos]
+				if strictCSV && !validateStrictCSVCell(cellRaw) {
+					*colBuf = cols
+					return readCnt, emitCnt, fmt.Errorf("%w: malformed CSV quoted field", ErrSyntax)
+				}
+				if maxCol >= 0 && len(cols) <= maxCol {
+					cols = append(cols, makeCSVCellValue(cellRaw))
 				}
 				cellStart = pos + 1
 			} else {
@@ -3263,6 +3351,10 @@ func (q *Query) processTabularShard(shard []byte, delim byte, rfcQuotes bool, he
 				}
 			}
 		}
+	}
+	if strictCSV && !(isLimit && wa.collectedCount() >= wa.st.limitN) && st.PrevInString != 0 {
+		*colBuf = cols
+		return readCnt, emitCnt, fmt.Errorf("%w: unclosed CSV quoted field", ErrSyntax)
 	}
 	if rowStart < n && !(isLimit && wa.collectedCount() >= wa.st.limitN) {
 		if err := finishRow(n); err != nil {
@@ -3385,10 +3477,15 @@ func exprUsesIdentity(n *exprNode) bool {
 	if n == nil {
 		return false
 	}
-	if n.kind == exprIdentity {
+	if n.kind == exprIdentity || (n.kind == exprNot && n.arg == nil) {
 		return true
 	}
-	if n.kind == exprCall1 && (n.fnCode == fnKeys || n.fnCode == fnHas || (n.arg == nil && (n.fnCode == fnLength || n.fnCode == fnType || n.fnCode == fnToString || n.fnCode == fnToNumber))) {
+	if n.kind == exprPath && len(n.steps) > 0 && n.steps[0].isIndex {
+		return true
+	}
+	if n.kind == exprCall1 && (n.fnCode == fnKeys || n.fnCode == fnHas ||
+		n.fnCode == fnContains || n.fnCode == fnStartsWith || n.fnCode == fnEndsWith ||
+		(n.arg == nil && (n.fnCode == fnLength || n.fnCode == fnType || n.fnCode == fnToString || n.fnCode == fnToNumber))) {
 		return true
 	}
 	if n.kind == exprPipe {
@@ -3453,9 +3550,12 @@ func (q *Query) execStreamingChunks(first []byte, initBytes int64, r io.Reader, 
 				eof = true
 			}
 		}
-		row, rest := splitFirstTabularRow(carry, delim, rfcQuotes)
+		row, rest, headerClosed := splitFirstTabularRowState(carry, delim, rfcQuotes)
 		if cfg.maxMemory > 0 && int64(len(row)) > cfg.maxMemory {
 			return ErrLimitExceeded
+		}
+		if cfg.strict && rfcQuotes && (!headerClosed || !validateStrictCSVRow(row, delim)) {
+			return fmt.Errorf("%w: malformed CSV header row", ErrSyntax)
 		}
 		if len(row) > 0 {
 			cols := parseTabularCells(row, delim, rfcQuotes, nil)
@@ -4334,7 +4434,7 @@ func (q *Query) evalStagesBounded(stageIdx, stopStage int, cur Value, ec *evalCt
 					return true
 				})
 			} else if cur.kind == KindObject {
-				ForEachObjectMember(cur.raw, func(_ []byte, _ bool, val Value) bool {
+				forEachUniqueObjectValue(cur.raw, func(val Value) bool {
 					if isLimit && wa.collectedCount() >= wa.st.limitN {
 						return false
 					}
@@ -5288,8 +5388,69 @@ func (wa *workerAgg) resolveGroupBucket(kv Value) (*groupBucket, error) {
 	default:
 		var cBuf [128]byte
 		kb := append(cBuf[:0], byte('0'+kv.kind))
-		kb = kv.AppendJSON(kb)
+		kb = appendCanonicalCompositeKey(kb, kv)
 		return wa.lookupOrCreateOtherGroup(kb, kv)
+	}
+}
+
+func appendCanonicalCompositeKey(dst []byte, v Value) []byte {
+	switch v.kind {
+	case KindMissing, KindNull:
+		return append(dst, "null"...)
+	case KindBool:
+		if v.boolVal {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+	case KindNumber:
+		if !v.hasNum && len(v.raw) >= 16 {
+			if iv, okI := parsePureInt64(v.raw); okI && (iv > 9007199254740992 || iv < -9007199254740992) {
+				return strconv.AppendInt(dst, iv, 10)
+			}
+		}
+		if f, okF := v.Float64(); okF {
+			if f == 0 {
+				return append(dst, '0')
+			}
+			return strconv.AppendFloat(dst, f, 'g', -1, 64)
+		}
+		return v.AppendJSON(dst)
+	case KindString:
+		var sTmp [128]byte
+		plain, ok := v.StringBytes(sTmp[:0])
+		if !ok {
+			plain = v.raw
+		}
+		return appendQuotedJSONString(dst, plain)
+	case KindArray:
+		dst = append(dst, '[')
+		first := true
+		ForEachArrayElem(v.raw, func(el Value) bool {
+			if !first {
+				dst = append(dst, ',')
+			}
+			first = false
+			dst = appendCanonicalCompositeKey(dst, el)
+			return true
+		})
+		return append(dst, ']')
+	case KindObject:
+		var stackM [16]objMember
+		var scratchK [256]byte
+		members := collectUniqueObjectMembers(v.raw, stackM[:0], scratchK[:0])
+		slices.SortFunc(members, func(x, y objMember) int { return bytes.Compare(x.key, y.key) })
+		dst = append(dst, '{')
+		for i, m := range members {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendQuotedJSONString(dst, m.key)
+			dst = append(dst, ':')
+			dst = appendCanonicalCompositeKey(dst, m.val)
+		}
+		return append(dst, '}')
+	default:
+		return v.AppendJSON(dst)
 	}
 }
 
@@ -5441,8 +5602,18 @@ func packBigEndianPrefix8(b []byte) uint64 {
 }
 
 func (wa *workerAgg) encodeBytesSortKey(b []byte, rank, valSlab uint32) (orderKey uint64, keyOff, keyMeta uint32) {
-	orderKey = packBigEndianPrefix8(b)
 	keyMeta = rank << metaRankShift
+	if rank == sortRankArr || rank == sortRankObj {
+		var hdr [4]byte
+		binary.LittleEndian.PutUint32(hdr[:], uint32(len(b)))
+		cur := wa.arenas[valSlab]
+		keyOff = uint32(len(cur))
+		cur = append(cur, hdr[:]...)
+		cur = append(cur, b...)
+		wa.arenas[valSlab] = cur
+		return 0, keyOff, keyMeta | metaKeyHasTail | valSlab
+	}
+	orderKey = packBigEndianPrefix8(b)
 	if len(b) <= 8 {
 		keyMeta |= uint32(len(b)) << metaKeyLenShift
 		return orderKey, 0, keyMeta
@@ -5525,6 +5696,8 @@ func (wa *workerAgg) buildSortEntry(cur, kv Value) sortEntry {
 	keyArenaNeed := 0
 	if hasBigInt {
 		keyArenaNeed = 8
+	} else if keyRank == sortRankArr || keyRank == sortRankObj {
+		keyArenaNeed = 4 + len(keyBytes)
 	} else if len(keyBytes) > 8 {
 		keyArenaNeed = 4 + (len(keyBytes) - 8)
 	}
@@ -5572,6 +5745,18 @@ func (wa *workerAgg) buildSortEntry(cur, kv Value) sortEntry {
 
 func compareSortEntrySlow(a, b sortEntry, arenas [][]byte) int {
 	rank := (a.meta >> metaRankShift) & 7
+	if rank == sortRankArr || rank == sortRankObj {
+		slabA := arenas[a.meta&metaArenaMask]
+		lenA := binary.LittleEndian.Uint32(slabA[a.keyOff : a.keyOff+4])
+		rawA := slabA[a.keyOff+4 : a.keyOff+4+lenA]
+		slabB := arenas[b.meta&metaArenaMask]
+		lenB := binary.LittleEndian.Uint32(slabB[b.keyOff : b.keyOff+4])
+		rawB := slabB[b.keyOff+4 : b.keyOff+4+lenB]
+		if rank == sortRankArr {
+			return compareArrays(rawA, rawB)
+		}
+		return compareObjects(rawA, rawB)
+	}
 	if rank == sortRankNum {
 		var ia, ib int64
 		if (a.meta & metaKeyBigInt) != 0 {
@@ -6064,10 +6249,14 @@ func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *e
 		pst := &q.stages[idx]
 		switch pst.kind {
 		case stageSortBy:
-			postAgg := newWorkerAgg(pst, 0, 0)
+			postAgg := newWorkerAgg(pst, 0, cfg.maxMemory)
+			var postMem atomic.Int64
+			postAgg.sharedMem = &postMem
 			for _, v := range curVals {
 				ec.scratch = ec.scratch[:0]
-				_ = postAgg.add(v, &ec)
+				if err := postAgg.add(v, &ec); err != nil {
+					return err
+				}
 			}
 			all, arenas := collectArenasAndEntries([]*workerAgg{postAgg})
 			desc := pst.sortDesc
@@ -6126,7 +6315,7 @@ func (q *Query) finishReducer(redIdx int, aggs []*workerAgg, w io.Writer, cfg *e
 						return true
 					})
 				} else if v.kind == KindObject {
-					ForEachObjectMember(v.raw, func(_ []byte, _ bool, val Value) bool {
+					forEachUniqueObjectValue(v.raw, func(val Value) bool {
 						expanded = append(expanded, cloneValue(val))
 						return true
 					})

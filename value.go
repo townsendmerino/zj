@@ -194,6 +194,9 @@ func (v Value) AppendJSON(dst []byte) []byte {
 		if math.IsNaN(v.num) || math.IsInf(v.num, 0) {
 			return append(dst, "null"...)
 		}
+		if v.num == 0 && math.Signbit(v.num) {
+			return append(dst, '-', '0')
+		}
 		if iv := int64(v.num); float64(iv) == v.num && v.num >= -9007199254740992 && v.num <= 9007199254740992 {
 			return strconv.AppendInt(dst, iv, 10)
 		}
@@ -252,18 +255,26 @@ func swarNeedEscapeMask(w uint64) uint64 {
 }
 
 func isCleanJSONStringInner(b []byte) bool {
+	var hiBits uint64
 	i := 0
 	for i+8 <= len(b) {
-		if swarNeedEscapeMask(binary.LittleEndian.Uint64(b[i:])) != 0 {
+		w := binary.LittleEndian.Uint64(b[i:])
+		if swarNeedEscapeMask(w) != 0 {
 			return false
 		}
+		hiBits |= w
 		i += 8
 	}
+	var tailHi byte
 	for ; i < len(b); i++ {
 		c := b[i]
 		if c < 0x20 || c == '"' || c == '\\' {
 			return false
 		}
+		tailHi |= c
+	}
+	if ((hiBits & swarHi80) | uint64(tailHi&0x80)) != 0 {
+		return utf8.Valid(b)
 	}
 	return true
 }
@@ -607,6 +618,12 @@ func parseFastFloat(b []byte) (float64, bool) {
 	}
 
 	f, err := strconv.ParseFloat(string(b), 64)
+	if errors.Is(err, strconv.ErrRange) && math.IsInf(f, 0) {
+		if f < 0 {
+			return -math.MaxFloat64, true
+		}
+		return math.MaxFloat64, true
+	}
 	return f, (err == nil || (f == 0 && errors.Is(err, strconv.ErrRange))) && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
@@ -758,8 +775,10 @@ func skipComposite(b []byte, pos int) (int, bool) {
 	if pos >= n || (b[pos] != '{' && b[pos] != '[') {
 		return pos, false
 	}
+	wantClose := b[pos] + 2 // '{'+2 == '}', '['+2 == ']'
 	if n-pos < 128 {
 		depth := 1
+		kindStack := uint64((b[pos] >> 5) & 1)
 		i := pos + 1
 		for i < n {
 			c := b[i]
@@ -775,8 +794,13 @@ func skipComposite(b []byte, pos int) (int, bool) {
 				return i, false
 			}
 			if c == '{' || c == '[' {
+				kindStack = (kindStack << 1) | uint64((c>>5)&1)
 				depth++
 			} else if c == '}' || c == ']' {
+				if (kindStack & 1) != uint64((c>>5)&1) {
+					return i, false
+				}
+				kindStack >>= 1
 				depth--
 				if depth == 0 {
 					return i + 1, true
@@ -816,6 +840,9 @@ func skipComposite(b []byte, pos int) (int, bool) {
 			} else {
 				depth--
 				if depth == 0 {
+					if b[i+bit] != wantClose {
+						return i + bit, false
+					}
 					return i + bit + 1, true
 				}
 				if depth < 0 {
@@ -841,6 +868,9 @@ func skipComposite(b []byte, pos int) (int, bool) {
 			} else {
 				depth--
 				if depth == 0 {
+					if b[i+bit] != wantClose {
+						return i + bit, false
+					}
 					return i + bit + 1, true
 				}
 				if depth < 0 {
@@ -1332,14 +1362,21 @@ func parseStepIndex(s string) (int, bool) {
 
 func validEscapedJSONStringInner(b []byte) bool {
 	n := len(b)
+	var hiBits uint64
 	i := 0
 	for i+8 <= n {
-		m := swarNeedEscapeMask(binary.LittleEndian.Uint64(b[i:]))
+		w := binary.LittleEndian.Uint64(b[i:])
+		m := swarNeedEscapeMask(w)
 		if m == 0 {
+			hiBits |= w
 			i += 8
 			continue
 		}
-		i += bits.TrailingZeros64(m) >> 3
+		tz := bits.TrailingZeros64(m)
+		if tz >= 8 {
+			hiBits |= w & ((uint64(1) << uint(tz&^7)) - 1)
+		}
+		i += tz >> 3
 		c := b[i]
 		if c < 0x20 || c == '"' {
 			return false
@@ -1363,6 +1400,7 @@ func validEscapedJSONStringInner(b []byte) bool {
 			return false
 		}
 	}
+	var tailHi byte
 	for ; i < n; i++ {
 		c := b[i]
 		if c < 0x20 || c == '"' {
@@ -1386,7 +1424,12 @@ func validEscapedJSONStringInner(b []byte) bool {
 			default:
 				return false
 			}
+			continue
 		}
+		tailHi |= c
+	}
+	if ((hiBits & swarHi80) | uint64(tailHi&0x80)) != 0 {
+		return utf8.Valid(b)
 	}
 	return true
 }
@@ -1401,6 +1444,7 @@ func validStringValue(v Value) bool {
 // Get extracts a nested JSON value along path steps in zero heap allocations, traversing intermediate
 // containers lazily via SIMD structural bitmasks and validating only the terminal target value.
 func Get(jsonBytes []byte, path ...string) (Value, bool) {
+	jsonBytes = stripUTF8BOM(jsonBytes)
 	if len(path) == 0 {
 		cur, end, ok := parseAt(jsonBytes, 0)
 		if !ok || skipWS(jsonBytes, end) != len(jsonBytes) {
@@ -1508,16 +1552,27 @@ func validateStringSpan(b []byte, pos int) (int, bool) {
 	if pos >= n || b[pos] != '"' {
 		return pos, false
 	}
-	i := pos + 1
+	start := pos + 1
+	var hiBits uint64
+	i := start
 	for i+8 <= n {
-		m := swarNeedEscapeMask(binary.LittleEndian.Uint64(b[i:]))
+		w := binary.LittleEndian.Uint64(b[i:])
+		m := swarNeedEscapeMask(w)
 		if m == 0 {
+			hiBits |= w
 			i += 8
 			continue
 		}
-		i += bits.TrailingZeros64(m) >> 3
+		tz := bits.TrailingZeros64(m)
+		if tz >= 8 {
+			hiBits |= w & ((uint64(1) << uint(tz&^7)) - 1)
+		}
+		i += tz >> 3
 		c := b[i]
 		if c == '"' {
+			if (hiBits&swarHi80) != 0 && !utf8.Valid(b[start:i]) {
+				return i, false
+			}
 			return i + 1, true
 		}
 		if c < 0x20 {
@@ -1543,12 +1598,16 @@ func validateStringSpan(b []byte, pos int) (int, bool) {
 			return i, false
 		}
 	}
+	var tailHi byte
 	for ; i < n; i++ {
 		c := b[i]
 		if c < 0x20 {
 			return i, false
 		}
 		if c == '"' {
+			if ((hiBits&swarHi80)|uint64(tailHi&0x80)) != 0 && !utf8.Valid(b[start:i]) {
+				return i, false
+			}
 			return i + 1, true
 		}
 		if c == '\\' {
@@ -1569,7 +1628,9 @@ func validateStringSpan(b []byte, pos int) (int, bool) {
 			default:
 				return i, false
 			}
+			continue
 		}
+		tailHi |= c
 	}
 	return n, false
 }
@@ -1577,7 +1638,7 @@ func validateStringSpan(b []byte, pos int) (int, bool) {
 func validateValueSpan(b []byte, pos, depth int) (int, bool) {
 	if depth > 64 {
 		endSub, ok := skipValueFast(b, pos)
-		if !ok || !json.Valid(b[pos:endSub]) {
+		if !ok || !json.Valid(b[pos:endSub]) || !utf8.Valid(b[pos:endSub]) {
 			return pos, false
 		}
 		return endSub, true
@@ -1669,7 +1730,9 @@ func validateValueSpan(b []byte, pos, depth int) (int, bool) {
 	}
 }
 
-// Validate checks full RFC-8259 validity of jsonBytes when strict validation is requested.
+// Validate checks full RFC-8259 validity (including strict UTF-8 and optional leading UTF-8 BOM) of jsonBytes.
 func Validate(jsonBytes []byte) bool {
-	return json.Valid(jsonBytes)
+	jsonBytes = stripUTF8BOM(jsonBytes)
+	end, ok := validateValueSpan(jsonBytes, 0, 0)
+	return ok && skipWS(jsonBytes, end) == len(jsonBytes)
 }

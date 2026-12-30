@@ -406,6 +406,38 @@ func TestCLIAndMmapFastPath(t *testing.T) {
 	}
 }
 
+func TestWithFaultSafeOption(t *testing.T) {
+	// Exercise WithFaultSafe(true) across multi-shard JSONL, multi-line JSON, and CSV execution:
+	jsonl := bytes.Repeat([]byte(`{"k":"prod","v":10,"pad":"0123456789abcdef0123456789abcdef"}`+"\n"), 45000)
+	for _, qStr := range []string{`select(.k == "prod") | .v`, `group_by(.k) | {k: .key, s: sum(.v)}`} {
+		q, err := zj.Compile(qStr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := q.ExecuteBytes(jsonl, &out, zj.WithFaultSafe(true), zj.WithWorkers(4)); err != nil {
+			t.Fatalf("ExecuteBytes WithFaultSafe(%s): %v", qStr, err)
+		}
+		if out.Len() == 0 {
+			t.Fatalf("WithFaultSafe(%s) produced empty output", qStr)
+		}
+	}
+
+	pretty := []byte("{\n  \"v\": 1\n}\n{\n  \"v\": 2\n}\n")
+	qSum, _ := zj.Compile(`sum(.v)`)
+	var out bytes.Buffer
+	if err := qSum.ExecuteBytes(pretty, &out, zj.WithFaultSafe(true), zj.WithFormat(zj.FormatJSON), zj.WithWorkers(2)); err != nil || out.String() != "3\n" {
+		t.Fatalf("pretty WithFaultSafe got err=%v out=%q", err, out.String())
+	}
+
+	csvData := bytes.Repeat([]byte("1,20\n2,30\n"), 20000)
+	csvFull := append([]byte("id,v\n"), csvData...)
+	out.Reset()
+	if err := qSum.ExecuteBytes(csvFull, &out, zj.WithFaultSafe(true), zj.WithFormat(zj.FormatCSV), zj.WithWorkers(4)); err != nil || out.String() != "1000000\n" {
+		t.Fatalf("CSV WithFaultSafe got err=%v out=%q", err, out.String())
+	}
+}
+
 func FuzzQueryJSONL(f *testing.F) {
 	f.Add([]byte(`{"a":1,"b":"hello","c":[10,20]}`+"\n"+`{"a":2,"b":"world\"esc"}`+"\n"), `select(.a >= 1) | {a, b}`)
 	f.Add([]byte("id,name,val\n1,\"a,b\",42\n2,\"c\"\"d\",99\n"), `group_by(.name) | {k: .key, s: sum(.val)}`)
