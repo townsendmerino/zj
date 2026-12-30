@@ -150,6 +150,8 @@ In CSV and TSV inputs, a cell whose text is a valid RFC 8259 JSON number (for ex
 
 In JSON and JSONL inputs, `zj` enforces strict RFC 8259 syntax: non-standard number spellings such as `NaN`, `Infinity`, `-Infinity`, leading zeros (`01`), leading plus signs (`+1`), and bare leading or trailing decimal points (`.5`, `1.`) count as malformed. By default, malformed records are skipped (blank lines are ignored) and `zj` reports the skipped count on standard error and in `--stats`; pass `--strict` (or `zj.WithStrict(true)`) to stop with an error on the first malformed record.
 
+Quantile aggregations (`p50`–`p99`) are exact up to 65,536 numeric values per group (or overall for ungrouped queries); above 65,536 values per group, quantiles are estimates from a deterministic 65,536-value reservoir sample.
+
 ---
 
 ## Benchmarks (Apple M1 Pro, 8 Cores)

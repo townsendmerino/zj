@@ -61,6 +61,7 @@ type reducerSink struct {
 	memUsed   atomic.Int64
 	shardBase int64
 	limitAgg  *workerAgg
+	masterAgg *workerAgg
 	allAggs   []*workerAgg
 }
 
@@ -111,11 +112,28 @@ func (c *execConfig) allocWorkerAggs(st *stage, workers int) (aggs []*workerAgg,
 
 func (q *Query) commitOrFinishReducer(redIdx int, aggs []*workerAgg, numShards int64, w io.Writer, cfg *execConfig) error {
 	if cfg.sink != nil {
+		prevBase := cfg.sink.shardBase
 		cfg.sink.shardBase += max(int64(1), numShards)
-		if cfg.sink.redStage.kind != stageLimit {
+		switch cfg.sink.redStage.kind {
+		case stageLimit:
+			return nil
+		case stageAgg, stageGroupBy:
+			if cfg.sink.masterAgg == nil {
+				ma := newWorkerAgg(cfg.sink.redStage, 0, cfg.maxMemory)
+				ma.sharedMem = &cfg.sink.memUsed
+				cfg.sink.masterAgg = ma
+			}
+			for i, wa := range aggs {
+				if err := cfg.sink.masterAgg.mergeChunkInOrder(wa, prevBase+int64(i)); err != nil {
+					return err
+				}
+				wa.releaseAllMem()
+			}
+			return nil
+		default:
 			cfg.sink.allAggs = append(cfg.sink.allAggs, aggs...)
+			return nil
 		}
-		return nil
 	}
 	return q.finishReducer(redIdx, aggs, w, cfg)
 }
@@ -249,6 +267,12 @@ func (s *Session) Finish() error {
 		}
 		return s.q.finishReducer(s.sink.redIdx, []*workerAgg{s.sink.limitAgg}, s.w, &finishCfg)
 	}
+	if s.sink.redStage.kind == stageAgg || s.sink.redStage.kind == stageGroupBy {
+		if s.sink.masterAgg == nil {
+			return s.q.execEmptyAgg(s.w, &finishCfg)
+		}
+		return s.q.finishReducer(s.sink.redIdx, []*workerAgg{s.sink.masterAgg}, s.w, &finishCfg)
+	}
 	if len(s.sink.allAggs) == 0 {
 		return s.q.execEmptyAgg(s.w, &finishCfg)
 	}
@@ -355,8 +379,9 @@ func defaultConfig(opts []Option) execConfig {
 }
 
 const (
-	defaultChunkSize   = 2 << 20 // 2 MiB L2-friendly worker shard size
-	preadChunkSize     = 1 << 20 // 1 MiB virtual pread range size
+	defaultChunkSize   = 2 << 20   // 2 MiB L2-friendly worker shard size
+	preadChunkSize     = 1 << 20   // 1 MiB virtual pread range size
+	aggChunkSize       = 264 << 10 // 264 KiB fixed -j-independent shard target for deterministic aggregations
 	preadLookahead     = 64 << 10
 	outBufPoolCap      = 256 << 10
 	maxPooledOutBufCap = 1 << 20
@@ -679,13 +704,20 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 		return nil
 	}
 
+	redIdx := q.firstReducerIdx()
+	orderSensitiveAgg := redIdx >= 0 && (q.stages[redIdx].kind == stageAgg || q.stages[redIdx].kind == stageGroupBy)
 	vChunk := adaptiveShardTarget64(size-dataStart, cfg.workers, preadChunkSize)
+	if orderSensitiveAgg {
+		vChunk = int64(aggChunkSize)
+	}
 	if cfg.maxMemory > 0 {
 		vChunk = min(vChunk, max(int64(4096), cfg.maxMemory/4))
 	}
 	lookahead := min(int64(preadLookahead), vChunk)
 	numChunks := (size - dataStart + vChunk - 1) / vChunk
-	redIdx := q.firstReducerIdx()
+	if orderSensitiveAgg && numChunks > 1 && (size-dataStart)-(numChunks-1)*vChunk <= vChunk/4 {
+		numChunks--
+	}
 
 	// Sequential early-exit fast path for limit(N): reads only prefix chunks until limitN items match.
 	if redIdx >= 0 && q.stages[redIdx].kind == stageLimit {
@@ -751,7 +783,55 @@ func (q *Query) ExecuteReaderAt(ra io.ReaderAt, size int64, w io.Writer, opts ..
 		workers = min(workers, maxW)
 	}
 
-	// Parallel lock-free Reducer / GroupBy / SortBy / Reverse path using exactly O(workers) workerAggs & buffers.
+	if orderSensitiveAgg {
+		chunkAggs, rd, sk, aerr := runOrderedChunkAggList(&q.stages[redIdx], numChunks, workers, &cfg, func() (func(int64, *workerAgg) (int64, int64, error), func()) {
+			var ec evalCtx
+			var colBuf []Value
+			wbPtr, wBuf := getPreadBuf(int(vChunk+lookahead), cfg.maxMemory)
+			return func(k int64, wa *workerAgg) (int64, int64, error) {
+				slice, _, realEnd, rerr := readSnappedPreadChunk(ra, k, numChunks, dataStart, size, vChunk, lookahead, cfg.maxMemory, &wBuf)
+				if rerr != nil {
+					return 0, 0, rerr
+				}
+				if len(slice) == 0 {
+					return 0, 0, nil
+				}
+				if fmtMode == FormatCSV && bytes.IndexByte(slice, '"') >= 0 && csvChunkHasEmbeddedNewline(slice, ',') {
+					return 0, 0, errEmbeddedCSVNewline
+				}
+				if fmtMode == FormatCSV || fmtMode == FormatTSV {
+					rCnt, _, perr := q.processTabularShard(slice, delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, redIdx, &ec, &colBuf, &cfg, nil, wa)
+					return rCnt, 0, perr
+				}
+				rCnt, sCnt, _, perr := q.processJSONLShard(slice, slice, realEnd >= size, redIdx, &ec, &cfg, nil, wa)
+				return rCnt, sCnt, perr
+			}, func() { putPreadBuf(wbPtr, wBuf) }
+		})
+		if aerr != nil {
+			if errors.Is(aerr, errEmbeddedCSVNewline) {
+				if cfg.stats != nil {
+					cfg.stats.BytesRead = 0
+				}
+				return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, opts...)
+			}
+			var mlErr *multiLineJSONError
+			if errors.As(aerr, &mlErr) {
+				if cfg.stats != nil {
+					cfg.stats.BytesRead = 0
+				}
+				mlOpts := append(slices.Clone(opts), WithFormat(FormatJSON))
+				return q.ExecuteStream(io.NewSectionReader(ra, 0, size), w, mlOpts...)
+			}
+			return aerr
+		}
+		if cfg.stats != nil {
+			cfg.stats.RecordsRead += rd
+			cfg.stats.RecordsSkipped += sk
+		}
+		return q.commitOrFinishReducer(redIdx, chunkAggs, numChunks, w, &cfg)
+	}
+
+	// Parallel lock-free SortBy / Reverse path using exactly O(workers) workerAggs & buffers.
 	if redIdx >= 0 {
 		aggs, shardBase, _ := cfg.allocWorkerAggs(&q.stages[redIdx], workers)
 		var nextChunk atomic.Int64
@@ -1811,6 +1891,15 @@ func (q *Query) firstReducerIdx() int {
 	return -1
 }
 
+func (q *Query) hasOrderSensitiveAgg() bool {
+	redIdx := q.firstReducerIdx()
+	if redIdx < 0 {
+		return false
+	}
+	k := q.stages[redIdx].kind
+	return k == stageAgg || k == stageGroupBy
+}
+
 // --- JSON / JSONL Execution ---
 
 func (q *Query) execJSONBytes(data []byte, w io.Writer, cfg *execConfig) error {
@@ -1863,10 +1952,15 @@ func (q *Query) execJSONBytes(data []byte, w io.Writer, cfg *execConfig) error {
 
 	if singleLineJSONL {
 		target := adaptiveShardTarget(len(data), cfg.workers, defaultChunkSize)
+		absorbTail := false
+		if q.hasOrderSensitiveAgg() {
+			target = aggChunkSize
+			absorbTail = true
+		}
 		if cfg.maxMemory > 0 {
 			target = min(target, int(max(int64(4096), cfg.maxMemory/4)))
 		}
-		shards := cutNewlineShards(data, target)
+		shards := cutNewlineShardsOpt(data, target, absorbTail)
 		return q.execJSONShards(data, shards, w, cfg)
 	}
 
@@ -1888,13 +1982,21 @@ func skipHorizontalWS(b []byte, pos int) int {
 }
 
 func cutNewlineShards(data []byte, targetChunk int) [][]byte {
-	if len(data) <= targetChunk {
+	return cutNewlineShardsOpt(data, targetChunk, false)
+}
+
+func cutNewlineShardsOpt(data []byte, targetChunk int, absorbTailSliver bool) [][]byte {
+	tailLimit := targetChunk
+	if absorbTailSliver {
+		tailLimit = targetChunk + targetChunk/4
+	}
+	if len(data) <= tailLimit {
 		return [][]byte{data}
 	}
 	shards := make([][]byte, 0, len(data)/targetChunk+2)
 	off := 0
 	for off < len(data) {
-		if len(data)-off <= targetChunk {
+		if len(data)-off <= tailLimit {
 			shards = append(shards, data[off:])
 			break
 		}
@@ -2243,6 +2345,42 @@ func (q *Query) execRecordSlices(recs [][]byte, w io.Writer, cfg *execConfig) er
 			return q.commitOrFinishReducer(redIdx, []*workerAgg{wa}, 1, w, cfg)
 		}
 
+		if q.stages[redIdx].kind == stageAgg || q.stages[redIdx].kind == stageGroupBy {
+			chunkAggs, rd, sk, aerr := runOrderedChunkAggList(&q.stages[redIdx], int64(numBatches), workers, cfg, func() (func(int64, *workerAgg) (int64, int64, error), func()) {
+				var ec evalCtx
+				return func(k int64, wa *workerAgg) (int64, int64, error) {
+					var readCnt, skipCnt int64
+					ferr := runFaultSafe(cfg.faultSafe, func() error {
+						start := int(k) * batchSize
+						end := min(len(recs), start+batchSize)
+						for _, raw := range recs[start:end] {
+							if cfg.maxMemory > 0 && int64(len(raw)) > cfg.maxMemory {
+								return ErrLimitExceeded
+							}
+							if err := q.processOneJSONRecord(raw, redIdx, &ec, cfg, nil, nil, wa); err != nil {
+								if cfg.strict || !errors.Is(err, ErrSyntax) {
+									return err
+								}
+								skipCnt++
+							} else {
+								readCnt++
+							}
+						}
+						return nil
+					})
+					return readCnt, skipCnt, ferr
+				}, func() {}
+			})
+			if aerr != nil {
+				return aerr
+			}
+			if cfg.stats != nil {
+				cfg.stats.RecordsRead += rd
+				cfg.stats.RecordsSkipped += sk
+			}
+			return q.commitOrFinishReducer(redIdx, chunkAggs, int64(numBatches), w, cfg)
+		}
+
 		// O(workers) workerAggs instead of O(numBatches)!
 		aggs, shardBase, _ := cfg.allocWorkerAggs(&q.stages[redIdx], workers)
 		var nextBatch atomic.Int64
@@ -2445,6 +2583,35 @@ func (q *Query) execJSONShards(fullData []byte, shards [][]byte, w io.Writer, cf
 			cfg.stats.RecordsSkipped += totalSkip
 		}
 		return q.commitOrFinishReducer(redIdx, []*workerAgg{wa}, int64(len(shards)), w, cfg)
+	}
+
+	if redIdx >= 0 && (q.stages[redIdx].kind == stageAgg || q.stages[redIdx].kind == stageGroupBy) {
+		workers := min(cfg.workers, len(shards))
+		chunkAggs, rd, sk, aerr := runOrderedChunkAggList(&q.stages[redIdx], int64(len(shards)), workers, cfg, func() (func(int64, *workerAgg) (int64, int64, error), func()) {
+			var ec evalCtx
+			return func(k int64, wa *workerAgg) (int64, int64, error) {
+				sIdx := int(k)
+				var rCnt, sCnt int64
+				ferr := runFaultSafe(cfg.faultSafe, func() error {
+					var e error
+					rCnt, sCnt, _, e = q.processJSONLShard(shards[sIdx], fullData[shardOffs[sIdx]:], true, redIdx, &ec, cfg, nil, wa)
+					return e
+				})
+				return rCnt, sCnt, ferr
+			}, func() {}
+		})
+		if aerr != nil {
+			var mlErr *multiLineJSONError
+			if errors.As(aerr, &mlErr) {
+				return restartAllMultiLine()
+			}
+			return aerr
+		}
+		if cfg.stats != nil {
+			cfg.stats.RecordsRead += rd
+			cfg.stats.RecordsSkipped += sk
+		}
+		return q.commitOrFinishReducer(redIdx, chunkAggs, int64(len(shards)), w, cfg)
 	}
 
 	if cfg.workers == 1 || len(shards) == 1 {
@@ -2993,10 +3160,15 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 
 	slotCols, maxCol := q.bindCSVColumns(headerMap)
 	target := adaptiveShardTarget(len(body), cfg.workers, defaultChunkSize)
+	absorbTail := false
+	if q.hasOrderSensitiveAgg() {
+		target = aggChunkSize
+		absorbTail = true
+	}
 	if cfg.maxMemory > 0 {
 		target = min(target, int(max(int64(4096), cfg.maxMemory/4)))
 	}
-	shards := cutTabularShardsSIMD(body, delim, rfcQuotes, target)
+	shards := cutTabularShardsSIMDOpt(body, delim, rfcQuotes, target, absorbTail)
 	redIdx := q.firstReducerIdx()
 
 	if redIdx >= 0 && q.stages[redIdx].kind == stageLimit {
@@ -3025,6 +3197,30 @@ func (q *Query) execTabularBytes(data []byte, delim byte, rfcQuotes bool, w io.W
 	}
 
 	workers := min(cfg.workers, len(shards))
+
+	if redIdx >= 0 && (q.stages[redIdx].kind == stageAgg || q.stages[redIdx].kind == stageGroupBy) {
+		chunkAggs, rd, _, aerr := runOrderedChunkAggList(&q.stages[redIdx], int64(len(shards)), workers, cfg, func() (func(int64, *workerAgg) (int64, int64, error), func()) {
+			var ec evalCtx
+			var colBuf []Value
+			return func(k int64, wa *workerAgg) (int64, int64, error) {
+				sIdx := int(k)
+				var rCnt int64
+				ferr := runFaultSafe(cfg.faultSafe, func() error {
+					var e error
+					rCnt, _, e = q.processTabularShard(shards[sIdx], delim, rfcQuotes, headerMap, headerNames, &slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, wa)
+					return e
+				})
+				return rCnt, 0, ferr
+			}, func() {}
+		})
+		if aerr != nil {
+			return aerr
+		}
+		if cfg.stats != nil {
+			cfg.stats.RecordsRead += rd
+		}
+		return q.commitOrFinishReducer(redIdx, chunkAggs, int64(len(shards)), w, cfg)
+	}
 
 	if redIdx >= 0 {
 		aggs, shardBase, _ := cfg.allocWorkerAggs(&q.stages[redIdx], workers)
@@ -3259,11 +3455,19 @@ func splitFirstTabularRowState(data []byte, delim byte, rfcQuotes bool) (row, re
 // cutTabularShardsSIMD partitions CSV/TSV bytes into ~targetChunk shards at unquoted record boundaries,
 // leaping across quote-free spans at memory bandwidth via bytes.IndexByte(data[i:], '"').
 func cutTabularShardsSIMD(data []byte, delim byte, rfcQuotes bool, targetChunk int) [][]byte {
-	if len(data) <= targetChunk {
+	return cutTabularShardsSIMDOpt(data, delim, rfcQuotes, targetChunk, false)
+}
+
+func cutTabularShardsSIMDOpt(data []byte, delim byte, rfcQuotes bool, targetChunk int, absorbTailSliver bool) [][]byte {
+	tailLimit := targetChunk
+	if absorbTailSliver {
+		tailLimit = targetChunk + targetChunk/4
+	}
+	if len(data) <= tailLimit {
 		return [][]byte{data}
 	}
 	if !rfcQuotes {
-		return cutNewlineShards(data, targetChunk)
+		return cutNewlineShardsOpt(data, targetChunk, absorbTailSliver)
 	}
 	shards := make([][]byte, 0, len(data)/targetChunk+2)
 	var st simd.ScanState
@@ -3272,7 +3476,7 @@ func cutTabularShardsSIMD(data []byte, delim byte, rfcQuotes bool, targetChunk i
 	n := len(data)
 
 	for i < n {
-		if n-start <= targetChunk {
+		if n-start <= tailLimit {
 			break
 		}
 		// Quote-free leap when outside quotes: skip directly across unquoted spans!
@@ -3280,7 +3484,7 @@ func cutTabularShardsSIMD(data []byte, delim byte, rfcQuotes bool, targetChunk i
 			qRel := bytes.IndexByte(data[i:], '"')
 			if qRel < 0 {
 				// Zero quotes remain in data[i:]: every '\n' from here to EOF is unquoted!
-				for n-start > targetChunk {
+				for n-start > tailLimit {
 					seek := max(i, start+targetChunk)
 					if seek >= n {
 						break
@@ -4146,8 +4350,12 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 
 	redIdx := q.firstReducerIdx()
 	isLimit := redIdx >= 0 && q.stages[redIdx].kind == stageLimit
+	orderSensitiveAgg := redIdx >= 0 && (q.stages[redIdx].kind == stageAgg || q.stages[redIdx].kind == stageGroupBy)
 
 	chunkAlloc64 := int64(preadChunkSize)
+	if orderSensitiveAgg {
+		chunkAlloc64 = int64(aggChunkSize)
+	}
 	if cfg.maxMemory > 0 {
 		chunkAlloc64 = min(chunkAlloc64, max(int64(4096), cfg.maxMemory/4))
 	}
@@ -4448,6 +4656,167 @@ func (q *Query) execStreamingChunksWithHeader(initCarry []byte, initBytes int64,
 	}()
 
 	var totalRead, totalSkip atomic.Int64
+
+	if orderSensitiveAgg {
+		targetStage := &q.stages[redIdx]
+		shardBase := int64(0)
+		var localMem atomic.Int64
+		memPtr := &localMem
+		if cfg.sink != nil {
+			targetStage = cfg.sink.redStage
+			shardBase = cfg.sink.shardBase
+			memPtr = &cfg.sink.memUsed
+		}
+		masterAgg := newWorkerAgg(targetStage, 0, cfg.maxMemory)
+		masterAgg.sharedMem = memPtr
+
+		aggWin := max(1, workers*2)
+		freeAggs := make(chan *workerAgg, aggWin)
+		for i := range aggWin {
+			ca := newWorkerAgg(targetStage, i, cfg.maxMemory)
+			ca.sharedMem = memPtr
+			freeAggs <- ca
+		}
+		releaseFreeAggs := func() {
+			for {
+				select {
+				case ca := <-freeAggs:
+					ca.releaseAllMem()
+				default:
+					return
+				}
+			}
+		}
+
+		aggResCh := make(chan aggChunkResult, aggWin)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var ec evalCtx
+				var colBuf []Value
+				for task := range workCh {
+					var ca *workerAgg
+					select {
+					case <-ctx.Done():
+						returnBuf(task.rawBuf)
+						continue
+					case ca = <-freeAggs:
+					}
+					ca.resetForAggShard(shardBase + task.seq)
+					var rd, sk int64
+					var err error
+					if fmtMode == FormatCSV || fmtMode == FormatTSV {
+						rd, _, err = q.processTabularShard(task.data, delim, rfcQuotes, headerMap, headerNames, slotCols, maxCol, redIdx, &ec, &colBuf, cfg, nil, ca)
+					} else {
+						rd, sk, _, err = q.processJSONLShard(task.data, task.data, true, redIdx, &ec, cfg, nil, ca)
+						var mlErr *multiLineJSONError
+						if errors.As(err, &mlErr) {
+							var rd2, sk2 int64
+							rd2, sk2, _, err = q.processSelfContainedMultiLineTail(task.data[mlErr.relOff:], redIdx, &ec, cfg, nil, ca)
+							rd += rd2
+							sk += sk2
+						}
+					}
+					returnBuf(task.rawBuf)
+					select {
+					case aggResCh <- aggChunkResult{idx: task.seq, agg: ca, read: rd, skipped: sk, err: err}:
+					case <-ctx.Done():
+						ca.releaseAllMem()
+					}
+				}
+			}()
+		}
+		go func() {
+			wg.Wait()
+			close(aggResCh)
+		}()
+
+		pendingAgg := make(map[int64]aggChunkResult, aggWin)
+		expectSeq := int64(0)
+		var retErr error
+		for res := range aggResCh {
+			if res.err != nil && retErr == nil {
+				retErr = res.err
+				cancel()
+			}
+			pendingAgg[res.idx] = res
+			for {
+				cur, ok := pendingAgg[expectSeq]
+				if !ok {
+					break
+				}
+				delete(pendingAgg, expectSeq)
+				if retErr == nil {
+					totalRead.Add(cur.read)
+					if cur.skipped > 0 {
+						totalSkip.Add(cur.skipped)
+					}
+					if merr := masterAgg.mergeChunkInOrder(cur.agg, shardBase+expectSeq); merr != nil {
+						retErr = merr
+						cancel()
+					}
+				}
+				if retErr != nil {
+					cur.agg.releaseAllMem()
+				} else {
+					freeAggs <- cur.agg
+				}
+				expectSeq++
+			}
+		}
+		for _, rem := range pendingAgg {
+			rem.agg.releaseAllMem()
+		}
+		releaseFreeAggs()
+		if retErr == nil {
+			if eb := readerErr.Load(); eb != nil {
+				retErr = eb.err
+			}
+		}
+		if retErr == nil {
+			retErr = cfg.ctx.Err()
+		}
+		if retErr != nil {
+			masterAgg.releaseAllMem()
+			return retErr
+		}
+		numStreamShards := expectSeq
+		if len(multiLineSwitchBuf) > 0 {
+			tailAgg := newWorkerAgg(targetStage, 0, cfg.maxMemory)
+			tailAgg.sharedMem = memPtr
+			tailAgg.resetForAggShard(shardBase + multiLineSwitchSeq)
+			numStreamShards = max(numStreamShards, multiLineSwitchSeq+1)
+			tailCfg := *cfg
+			var tailStats Stats
+			tailCfg.stats = &tailStats
+			var remR io.Reader = r
+			if multiLineSwitchEOF {
+				remR = bytes.NewReader(nil)
+			}
+			if err := q.execMultiLineJSONStreamInto(multiLineSwitchBuf, totalBytesAtomic.Load(), remR, w, &tailCfg, tailAgg); err != nil {
+				tailAgg.releaseAllMem()
+				masterAgg.releaseAllMem()
+				return err
+			}
+			totalBytesAtomic.Store(tailStats.BytesRead)
+			totalRead.Add(tailStats.RecordsRead)
+			totalSkip.Add(tailStats.RecordsSkipped)
+			merr := masterAgg.mergeChunkInOrder(tailAgg, shardBase+multiLineSwitchSeq)
+			tailAgg.releaseAllMem()
+			if merr != nil {
+				masterAgg.releaseAllMem()
+				return merr
+			}
+		}
+		if cfg.stats != nil {
+			cfg.stats.BytesRead = totalBytesAtomic.Load()
+			cfg.stats.RecordsRead += totalRead.Load()
+			cfg.stats.RecordsSkipped += totalSkip.Load()
+		}
+		return q.commitOrFinishReducer(redIdx, []*workerAgg{masterAgg}, numStreamShards, w, cfg)
+	}
 
 	// Reducer path: exactly O(workers) persistent workerAggs across the entire stream (zero allAggs leak!).
 	if redIdx >= 0 {
@@ -5112,22 +5481,26 @@ func (a *aggAcc) drawVitterSkip() {
 	}
 }
 
-func (a *aggAcc) addSample(v float64, initCap int, memLimit int64, sharedMem *atomic.Int64) error {
+func (a *aggAcc) addSample(v float64, initCap int, wa *workerAgg) error {
 	a.numCount++
 	if len(a.samples) < maxExactQuantile {
-		if a.samples == nil && initCap > 0 && (memLimit <= 0 || memLimit >= 4<<20) {
-			a.samples = make([]float64, 0, initCap)
-			if memLimit > 0 && sharedMem != nil {
-				if sharedMem.Add(int64(initCap*8)) > memLimit {
-					return ErrLimitExceeded
+		if a.samples == nil {
+			if n := len(wa.samplePool); n > 0 {
+				a.samples = wa.samplePool[n-1][:0]
+				wa.samplePool[n-1] = nil
+				wa.samplePool = wa.samplePool[:n-1]
+			} else if initCap > 0 && (wa.maxMemory <= 0 || wa.maxMemory >= 4<<20) {
+				if err := wa.chargeMem(int64(initCap * 8)); err != nil {
+					return err
 				}
+				a.samples = make([]float64, 0, initCap)
 			}
 		}
 		oldCap := cap(a.samples)
 		a.samples = append(a.samples, v)
-		if newCap := cap(a.samples); newCap > oldCap && memLimit > 0 && sharedMem != nil {
-			if sharedMem.Add(int64((newCap-oldCap)*8)) > memLimit {
-				return ErrLimitExceeded
+		if newCap := cap(a.samples); newCap > oldCap {
+			if err := wa.chargeMem(int64((newCap - oldCap) * 8)); err != nil {
+				return err
 			}
 		}
 		if len(a.samples) == maxExactQuantile {
@@ -5497,12 +5870,13 @@ type shardRun struct {
 }
 
 type workerAgg struct {
-	st        *stage
-	workerID  int
-	shardIdx  int64
-	seqNext   int
-	maxMemory int64
-	sharedMem *atomic.Int64
+	st         *stage
+	workerID   int
+	shardIdx   int64
+	seqNext    int
+	maxMemory  int64
+	memCharged int64
+	sharedMem  *atomic.Int64
 
 	// stageAgg
 	single []aggAcc
@@ -5510,6 +5884,8 @@ type workerAgg struct {
 	// stageGroupBy: typed zero-copy open-addressed tables + flat accArena
 	buckets     []groupBucket
 	accArena    []aggAcc
+	accSlab     []aggAcc
+	samplePool  [][]float64
 	nullBktIdx  int32
 	boolBktIdx  [2]int32
 	strSlots    []strGroupSlot
@@ -5522,6 +5898,32 @@ type workerAgg struct {
 	entries []sortEntry
 	arenas  [][]byte
 	runs    []shardRun
+}
+
+func mixAggSeed64(shardIdx int64, keyHash uint64, specIdx int) uint64 {
+	z := uint64(shardIdx)*0x9e3779b97f4a7c15 + keyHash*0xbf58476d1ce4e5b9 + uint64(specIdx+1)*0x94d049bb133111eb + 0x517cc1b727220a95
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	z ^= z >> 31
+	if z == 0 {
+		return 0x2545f4914f6cdd1d
+	}
+	return z
+}
+
+func groupKeySeedHash(kind groupKeyKind, numBits uint64, strKey []byte) uint64 {
+	switch kind {
+	case gkNull:
+		return 0x1000000000000001
+	case gkBool:
+		return 0x2000000000000000 | (numBits & 1)
+	case gkNum:
+		return hashUint64Key(numBits) ^ 0x3000000000000003
+	case gkStr:
+		return hashGroupBytes64(strKey) ^ 0x4000000000000004
+	default:
+		return hashGroupBytes64(strKey) ^ 0x5000000000000005
+	}
 }
 
 func newWorkerAgg(st *stage, workerID int, maxMem int64) *workerAgg {
@@ -5537,13 +5939,95 @@ func newWorkerAgg(st *stage, workerID int, maxMem int64) *workerAgg {
 	case stageAgg:
 		wa.single = make([]aggAcc, len(st.aggSpecs))
 		for i := range wa.single {
-			wa.single[i].rngState = uint64(workerID*131+i+1) * 0x517cc1b727220a95
+			wa.single[i].rngState = mixAggSeed64(int64(workerID), 0, i)
 		}
 	}
 	return wa
 }
 
+func (wa *workerAgg) releaseAllMem() {
+	if wa.sharedMem != nil && wa.memCharged > 0 {
+		wa.sharedMem.Add(-wa.memCharged)
+	}
+	wa.memCharged = 0
+}
+
+func (wa *workerAgg) resetForAggShard(shardIdx int64) {
+	wa.shardIdx = shardIdx
+	wa.seqNext = 0
+	switch wa.st.kind {
+	case stageAgg:
+		var retained int64
+		for i := range wa.single {
+			var s []float64
+			if wa.single[i].samples != nil {
+				s = wa.single[i].samples[:0]
+				retained += int64(cap(s) * 8)
+			}
+			wa.single[i] = aggAcc{
+				rngState: mixAggSeed64(shardIdx, 0, i),
+				samples:  s,
+			}
+		}
+		if rel := wa.memCharged - retained; rel > 0 && wa.sharedMem != nil {
+			wa.sharedMem.Add(-rel)
+		}
+		wa.memCharged = retained
+
+	case stageGroupBy:
+		var retained int64
+		for _, s := range wa.samplePool {
+			retained += int64(cap(s) * 8)
+		}
+		for bi := range wa.buckets {
+			accs := wa.buckets[bi].accs
+			for i := range accs {
+				if s := accs[i].samples; s != nil && len(wa.samplePool) < 64 {
+					wa.samplePool = append(wa.samplePool, s[:0])
+					retained += int64(cap(s) * 8)
+				}
+			}
+			wa.buckets[bi] = groupBucket{}
+		}
+		wa.buckets = wa.buckets[:0]
+		if wa.accSlab != nil {
+			wa.accArena = wa.accSlab[:0]
+		} else {
+			wa.accArena = nil
+		}
+		wa.nullBktIdx = -1
+		wa.boolBktIdx = [2]int32{-1, -1}
+		if wa.strCount > 0 {
+			clear(wa.strSlots)
+			wa.strCount = 0
+		}
+		if wa.numCount > 0 {
+			clear(wa.numSlots)
+			wa.numCount = 0
+		}
+		if len(wa.otherGroups) > 0 {
+			clear(wa.otherGroups)
+		}
+		if rel := wa.memCharged - retained; rel > 0 && wa.sharedMem != nil {
+			wa.sharedMem.Add(-rel)
+		}
+		wa.memCharged = retained
+	}
+}
+
 func (wa *workerAgg) beginShard(shardIdx int64) {
+	if wa.st.kind == stageAgg || wa.st.kind == stageGroupBy {
+		wa.shardIdx = shardIdx
+		wa.seqNext = 0
+		if wa.st.kind == stageAgg {
+			for i := range wa.single {
+				if wa.single[i].count == 0 && wa.single[i].numCount == 0 && !wa.single[i].hasVal && !wa.single[i].hasRaw {
+					wa.single[i].rngState = mixAggSeed64(shardIdx, 0, i)
+				}
+			}
+		}
+		return
+	}
 	if wa.st.kind == stageReverse && len(wa.runs) > 0 {
 		wa.runs[len(wa.runs)-1].end = len(wa.entries)
 	}
@@ -5578,30 +6062,38 @@ func normalizeCSVValueForClone(v Value) Value {
 }
 
 func (wa *workerAgg) chargeMem(delta int64) error {
-	if wa.maxMemory <= 0 || wa.sharedMem == nil {
+	if delta <= 0 {
 		return nil
 	}
-	if wa.sharedMem.Add(delta) > wa.maxMemory {
-		return ErrLimitExceeded
+	if wa.sharedMem != nil {
+		cur := wa.sharedMem.Add(delta)
+		wa.memCharged += delta
+		if wa.maxMemory > 0 && cur > wa.maxMemory {
+			return ErrLimitExceeded
+		}
+		return nil
 	}
 	return nil
 }
 
-func (wa *workerAgg) allocAccSlice() []aggAcc {
+func (wa *workerAgg) allocAccSlice(keyHash uint64) []aggAcc {
 	k := len(wa.st.aggSpecs)
 	if k == 0 {
 		return nil
 	}
 	if cap(wa.accArena)-len(wa.accArena) < k {
 		chunk := max(64*k, k)
-		wa.accArena = make([]aggAcc, 0, chunk)
+		slab := make([]aggAcc, 0, chunk)
+		if wa.accSlab == nil {
+			wa.accSlab = slab
+		}
+		wa.accArena = slab
 	}
 	off := len(wa.accArena)
 	wa.accArena = wa.accArena[:off+k]
 	accs := wa.accArena[off : off+k]
-	seedBase := uint64(wa.workerID*977 + len(wa.buckets) + 1)
 	for i := range accs {
-		accs[i] = aggAcc{rngState: (seedBase + uint64(i)) * 0x517cc1b727220a95}
+		accs[i] = aggAcc{rngState: mixAggSeed64(wa.shardIdx, keyHash, i)}
 	}
 	return accs
 }
@@ -5610,13 +6102,14 @@ func (wa *workerAgg) newGroupBucket(kind groupKeyKind, numBits uint64, strKey []
 	if err := wa.chargeMem(int64(128 + keyBytesCharge + len(wa.st.aggSpecs)*64)); err != nil {
 		return nil, 0, err
 	}
+	keyHash := groupKeySeedHash(kind, numBits, strKey)
 	idx := int32(len(wa.buckets))
 	wa.buckets = append(wa.buckets, groupBucket{
 		kind:    kind,
 		numBits: numBits,
 		strKey:  strKey,
 		keyVal:  normalizeCSVValueForClone(kv),
-		accs:    wa.allocAccSlice(),
+		accs:    wa.allocAccSlice(keyHash),
 	})
 	return &wa.buckets[idx], idx, nil
 }
@@ -6355,9 +6848,438 @@ func (wa *workerAgg) updateAccs(accs []aggAcc, sampleInitCap int, cur Value, ec 
 				continue // shares leader's reservoir!
 			}
 			if f, ok := getFloat(spec.argGroup); ok {
-				if err := acc.addSample(f, sampleInitCap, wa.maxMemory, wa.sharedMem); err != nil {
+				if err := acc.addSample(f, sampleInitCap, wa); err != nil {
 					return err
 				}
+			}
+		}
+	}
+	return nil
+}
+
+type aggChunkResult struct {
+	idx     int64
+	agg     *workerAgg
+	read    int64
+	skipped int64
+	err     error
+}
+
+const maxDirectOrderedAggShards = 64
+
+// runOrderedChunkAggList accumulates each chunk into its own chunk-seeded accumulator (zero channels,
+// zero extra copy/rehash when numChunks <= 64, and bounded O(workers) ring for larger files).
+func runOrderedChunkAggList(st *stage, numChunks int64, workers int, cfg *execConfig, initWorker func() (func(int64, *workerAgg) (int64, int64, error), func())) ([]*workerAgg, int64, int64, error) {
+	if numChunks > maxDirectOrderedAggShards {
+		ma, rd, sk, err := runOrderedChunkAgg(st, numChunks, workers, cfg, initWorker)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		return []*workerAgg{ma}, rd, sk, nil
+	}
+
+	targetStage := st
+	shardBase := int64(0)
+	var localMem atomic.Int64
+	memPtr := &localMem
+	if cfg.sink != nil {
+		targetStage = cfg.sink.redStage
+		shardBase = cfg.sink.shardBase
+		memPtr = &cfg.sink.memUsed
+	}
+
+	n := int(numChunks)
+	aggs := make([]*workerAgg, n)
+	for k := range n {
+		ca := newWorkerAgg(targetStage, k, cfg.maxMemory)
+		ca.sharedMem = memPtr
+		ca.resetForAggShard(shardBase + int64(k))
+		aggs[k] = ca
+	}
+	releaseAll := func() {
+		for _, ca := range aggs {
+			if ca != nil {
+				ca.releaseAllMem()
+			}
+		}
+	}
+
+	if workers <= 1 || n <= 1 {
+		execFn, cleanup := initWorker()
+		defer cleanup()
+		var totalRead, totalSkip int64
+		for k := range n {
+			if err := cfg.ctx.Err(); err != nil {
+				releaseAll()
+				return nil, 0, 0, err
+			}
+			rd, sk, err := execFn(int64(k), aggs[k])
+			if err != nil {
+				releaseAll()
+				return nil, 0, 0, err
+			}
+			totalRead += rd
+			totalSkip += sk
+		}
+		return aggs, totalRead, totalSkip, nil
+	}
+
+	var nextChunk atomic.Int64
+	var firstErr atomic.Pointer[errBox]
+	var totalRead, totalSkip atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			execFn, cleanup := initWorker()
+			defer cleanup()
+			for {
+				if firstErr.Load() != nil {
+					return
+				}
+				if err := cfg.ctx.Err(); err != nil {
+					firstErr.CompareAndSwap(nil, &errBox{err: err})
+					return
+				}
+				k := int(nextChunk.Add(1) - 1)
+				if k >= n {
+					return
+				}
+				rd, sk, err := execFn(int64(k), aggs[k])
+				if err != nil {
+					firstErr.CompareAndSwap(nil, &errBox{err: err})
+					return
+				}
+				totalRead.Add(rd)
+				if sk > 0 {
+					totalSkip.Add(sk)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if eb := firstErr.Load(); eb != nil {
+		releaseAll()
+		return nil, 0, 0, eb.err
+	}
+	if err := cfg.ctx.Err(); err != nil {
+		releaseAll()
+		return nil, 0, 0, err
+	}
+	return aggs, totalRead.Load(), totalSkip.Load(), nil
+}
+
+func runOrderedChunkAgg(st *stage, numChunks int64, workers int, cfg *execConfig, initWorker func() (func(int64, *workerAgg) (int64, int64, error), func())) (*workerAgg, int64, int64, error) {
+	targetStage := st
+	shardBase := int64(0)
+	var localMem atomic.Int64
+	memPtr := &localMem
+	if cfg.sink != nil {
+		targetStage = cfg.sink.redStage
+		shardBase = cfg.sink.shardBase
+		memPtr = &cfg.sink.memUsed
+	}
+
+	masterAgg := newWorkerAgg(targetStage, 0, cfg.maxMemory)
+	masterAgg.sharedMem = memPtr
+
+	if workers <= 1 || numChunks <= 1 {
+		chunkAgg := newWorkerAgg(targetStage, 0, cfg.maxMemory)
+		chunkAgg.sharedMem = memPtr
+		execFn, cleanup := initWorker()
+		defer cleanup()
+		var totalRead, totalSkip int64
+		for k := int64(0); k < numChunks; k++ {
+			if err := cfg.ctx.Err(); err != nil {
+				chunkAgg.releaseAllMem()
+				masterAgg.releaseAllMem()
+				return nil, 0, 0, err
+			}
+			chunkAgg.resetForAggShard(shardBase + k)
+			rd, sk, err := execFn(k, chunkAgg)
+			if err != nil {
+				chunkAgg.releaseAllMem()
+				masterAgg.releaseAllMem()
+				return nil, 0, 0, err
+			}
+			totalRead += rd
+			totalSkip += sk
+			if err := masterAgg.mergeChunkInOrder(chunkAgg, shardBase+k); err != nil {
+				chunkAgg.releaseAllMem()
+				masterAgg.releaseAllMem()
+				return nil, 0, 0, err
+			}
+		}
+		chunkAgg.releaseAllMem()
+		return masterAgg, totalRead, totalSkip, nil
+	}
+
+	window := int(min(numChunks, int64(workers*2)))
+	freeAggs := make(chan *workerAgg, window)
+	for i := range window {
+		ca := newWorkerAgg(targetStage, i, cfg.maxMemory)
+		ca.sharedMem = memPtr
+		freeAggs <- ca
+	}
+	releaseFreeAggs := func() {
+		for {
+			select {
+			case ca := <-freeAggs:
+				ca.releaseAllMem()
+			default:
+				return
+			}
+		}
+	}
+
+	resCh := make(chan aggChunkResult, window)
+	ctx, cancel := context.WithCancel(cfg.ctx)
+	defer cancel()
+
+	var nextChunk atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			execFn, cleanup := initWorker()
+			defer cleanup()
+			for {
+				var ca *workerAgg
+				select {
+				case <-ctx.Done():
+					return
+				case ca = <-freeAggs:
+				}
+				k := nextChunk.Add(1) - 1
+				if k >= numChunks {
+					freeAggs <- ca
+					return
+				}
+				ca.resetForAggShard(shardBase + k)
+				rd, sk, err := execFn(k, ca)
+				select {
+				case resCh <- aggChunkResult{idx: k, agg: ca, read: rd, skipped: sk, err: err}:
+				case <-ctx.Done():
+					ca.releaseAllMem()
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+
+	pending := make(map[int64]aggChunkResult, window)
+	expect := int64(0)
+	var totalRead, totalSkip int64
+	var retErr error
+
+	for r := range resCh {
+		if r.err != nil && retErr == nil {
+			retErr = r.err
+			cancel()
+		}
+		pending[r.idx] = r
+		for {
+			cur, ok := pending[expect]
+			if !ok {
+				break
+			}
+			delete(pending, expect)
+			if retErr == nil {
+				totalRead += cur.read
+				totalSkip += cur.skipped
+				if merr := masterAgg.mergeChunkInOrder(cur.agg, shardBase+expect); merr != nil {
+					retErr = merr
+					cancel()
+				}
+			}
+			if retErr != nil {
+				cur.agg.releaseAllMem()
+			} else {
+				freeAggs <- cur.agg
+			}
+			expect++
+		}
+	}
+	for _, rem := range pending {
+		rem.agg.releaseAllMem()
+	}
+	releaseFreeAggs()
+	if retErr == nil {
+		retErr = cfg.ctx.Err()
+	}
+	if retErr != nil {
+		masterAgg.releaseAllMem()
+		return nil, 0, 0, retErr
+	}
+	return masterAgg, totalRead, totalSkip, nil
+}
+
+func (wa *workerAgg) mergeQuantileAcc(dst, src *aggAcc, mergeSeed uint64) error {
+	nC := src.numCount
+	lC := len(src.samples)
+	if nC == 0 || lC == 0 {
+		return nil
+	}
+	nM := dst.numCount
+	lM := len(dst.samples)
+
+	if nM+nC <= maxExactQuantile {
+		oldCap := cap(dst.samples)
+		dst.samples = append(dst.samples, src.samples...)
+		if newCap := cap(dst.samples); newCap > oldCap {
+			if err := wa.chargeMem(int64((newCap - oldCap) * 8)); err != nil {
+				return err
+			}
+		}
+		dst.numCount = nM + nC
+		return nil
+	}
+
+	if nM == 0 {
+		oldCap := cap(dst.samples)
+		if cap(dst.samples) < lC {
+			dst.samples = make([]float64, lC)
+			if err := wa.chargeMem(int64((cap(dst.samples) - oldCap) * 8)); err != nil {
+				return err
+			}
+		} else {
+			dst.samples = dst.samples[:lC]
+		}
+		copy(dst.samples, src.samples)
+		dst.numCount = nC
+		return nil
+	}
+
+	rng := mergeSeed
+	total := nM + nC
+	exact := float64(maxExactQuantile) * float64(nC) / float64(total)
+	takeC := int(math.Floor(exact))
+	if frac := exact - float64(takeC); frac > 0 && uniformOpen01(&rng) < frac {
+		takeC++
+	}
+	if minTake := maxExactQuantile - lM; takeC < minTake {
+		takeC = minTake
+	}
+	if takeC > lC {
+		takeC = lC
+	}
+
+	smp := src.samples
+	for j := 0; j < takeC; j++ {
+		pick := j + int(nextSplitMix64(&rng, uint64(lC-j)))
+		smp[j], smp[pick] = smp[pick], smp[j]
+	}
+
+	if lM == maxExactQuantile {
+		for j := 0; j < takeC; j++ {
+			pick := j + int(nextSplitMix64(&rng, uint64(maxExactQuantile-j)))
+			dst.samples[j], dst.samples[pick] = dst.samples[pick], dst.samples[j]
+		}
+		copy(dst.samples[:takeC], smp[:takeC])
+	} else {
+		takeM := maxExactQuantile - takeC
+		dropM := lM - takeM
+		for j := 0; j < dropM; j++ {
+			pick := j + int(nextSplitMix64(&rng, uint64(lM-j)))
+			dst.samples[j], dst.samples[pick] = dst.samples[pick], dst.samples[j]
+		}
+		copy(dst.samples[:dropM], smp[:dropM])
+		oldCap := cap(dst.samples)
+		dst.samples = append(dst.samples[:lM], smp[dropM:takeC]...)
+		if newCap := cap(dst.samples); newCap > oldCap {
+			if err := wa.chargeMem(int64((newCap - oldCap) * 8)); err != nil {
+				return err
+			}
+		}
+	}
+	dst.numCount = total
+	return nil
+}
+
+func (wa *workerAgg) lookupOrCreateBucketFrom(cb *groupBucket) (*groupBucket, error) {
+	switch cb.kind {
+	case gkNull:
+		if wa.nullBktIdx >= 0 {
+			return &wa.buckets[wa.nullBktIdx], nil
+		}
+		bkt, idx, err := wa.newGroupBucket(gkNull, 0, nil, cb.keyVal, 1)
+		if err != nil {
+			return nil, err
+		}
+		wa.nullBktIdx = idx
+		return bkt, nil
+
+	case gkBool:
+		bi := cb.numBits & 1
+		if wa.boolBktIdx[bi] >= 0 {
+			return &wa.buckets[wa.boolBktIdx[bi]], nil
+		}
+		bkt, idx, err := wa.newGroupBucket(gkBool, bi, nil, cb.keyVal, 1)
+		if err != nil {
+			return nil, err
+		}
+		wa.boolBktIdx[bi] = idx
+		return bkt, nil
+
+	case gkNum:
+		return wa.lookupOrCreateNumGroup(cb.numBits, cb.keyVal)
+
+	case gkStr:
+		return wa.lookupOrCreateStrGroup(cb.strKey, cb.keyVal)
+
+	default:
+		return wa.lookupOrCreateOtherGroup(cb.strKey, cb.keyVal)
+	}
+}
+
+func (wa *workerAgg) mergeAccSliceInOrder(dst, src []aggAcc, shardIdx int64, keyHash uint64) error {
+	for i, spec := range wa.st.aggSpecs {
+		if spec.op == aggQuantile {
+			if spec.quantileLeader >= 0 {
+				continue
+			}
+			mergeSeed := mixAggSeed64(shardIdx, keyHash, i) ^ 0x6a09e667f3bcc908
+			if err := wa.mergeQuantileAcc(&dst[i], &src[i], mergeSeed); err != nil {
+				return err
+			}
+		} else {
+			prevMinLen := len(dst[i].minRaw.raw)
+			prevMaxLen := len(dst[i].maxRaw.raw)
+			dst[i].mergeScalarFrom(&src[i], spec.op)
+			if delta := int64((len(dst[i].minRaw.raw) - prevMinLen) + (len(dst[i].maxRaw.raw) - prevMaxLen)); delta > 0 {
+				if err := wa.chargeMem(delta); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (wa *workerAgg) mergeChunkInOrder(chunk *workerAgg, shardIdx int64) error {
+	switch wa.st.kind {
+	case stageAgg:
+		return wa.mergeAccSliceInOrder(wa.single, chunk.single, shardIdx, 0)
+	case stageGroupBy:
+		for bi := range chunk.buckets {
+			cb := &chunk.buckets[bi]
+			mb, err := wa.lookupOrCreateBucketFrom(cb)
+			if err != nil {
+				return err
+			}
+			keyHash := groupKeySeedHash(cb.kind, cb.numBits, cb.strKey)
+			if err := wa.mergeAccSliceInOrder(mb.accs, cb.accs, shardIdx, keyHash); err != nil {
+				return err
 			}
 		}
 	}

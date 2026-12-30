@@ -1,33 +1,18 @@
 package zj_test
 
-// Reproductions of the open findings from the December 2026 correctness review (zj at
-// v0.2.1). Each test asserts the behavior the review recommends, so it fails until its
-// finding is fixed. They are skipped by default so the suite stays green; run them with
-//
-//	ZJ_REVIEW_REPRO=1 go test -run TestRepro ./...
-//
-// When a finding is fixed, delete the reviewRepro call at the top of its test and the test
-// becomes an ordinary regression test. The tests that go through the command line are in
-// cmd/zj/review_repro_test.go.
+// Regression tests for the findings from the December 2026 correctness review (zj at v0.2.1).
+// The tests that go through the command line are in cmd/zj/review_repro_test.go.
 
 import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/townsendmerino/zj"
 )
-
-func reviewRepro(t *testing.T, finding string) {
-	t.Helper()
-	if os.Getenv("ZJ_REVIEW_REPRO") == "" {
-		t.Skipf("reproduces open review finding %s; set ZJ_REVIEW_REPRO=1 to run it", finding)
-	}
-}
 
 func reproExec(t *testing.T, query string, data []byte, opts ...zj.Option) (string, error) {
 	t.Helper()
@@ -433,8 +418,6 @@ func TestReproStatsCountSkippedRecords(t *testing.T) {
 // This one depends on scheduling. On a two-core machine every query below gave at least two
 // different answers within the first few runs; on a single core it may pass without a fix.
 func TestReproParallelRunsGiveTheSameAnswer(t *testing.T) {
-	reviewRepro(t, "zj-5")
-
 	// 200,000 records in one group: about 6 MiB, so several 1 MiB chunks, and three times the
 	// number of values zj keeps for an exact quantile.
 	var input bytes.Buffer
@@ -468,6 +451,29 @@ func TestReproParallelRunsGiveTheSameAnswer(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+
+	// Verify output is also independent of -j (worker count 1, 2, 4, 8) for both top-level and group_by queries:
+	for _, query := range []string{
+		`sum(.ms)`,
+		`avg(.ms)`,
+		`p50(.ms)`,
+		`p99(.ms)`,
+		`group_by(.route) | {r: .key, s: sum(.ms), q: p99(.ms)}`,
+	} {
+		want1, err := reproExec(t, query, data, zj.WithWorkers(1))
+		if err != nil {
+			t.Fatalf("%s -j 1: %v", query, err)
+		}
+		for _, w := range []int{2, 4, 8} {
+			gotW, err := reproExec(t, query, data, zj.WithWorkers(w))
+			if err != nil {
+				t.Fatalf("%s -j %d: %v", query, w, err)
+			}
+			if gotW != want1 {
+				t.Errorf("%s worker-count dependence:\n  -j 1: %q\n  -j %d: %q", query, want1, w, gotW)
+			}
 		}
 	}
 }
