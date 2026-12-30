@@ -61,8 +61,6 @@ func TestJSONLAndNDJSONFileExtensionsSelectJSONL(t *testing.T) {
 // Several files should give what the same bytes give on standard input. The `.ms` filter is
 // the control and passes today.
 func TestReproReducersTreatSeveralFilesAsOneStream(t *testing.T) {
-	reviewRepro(t, "zj-3")
-
 	dir := t.TempDir()
 	monday := `{"r":"/a","ms":1}` + "\n" + `{"r":"/b","ms":5}` + "\n"
 	tuesday := `{"r":"/a","ms":2}` + "\n" + `{"r":"/a","ms":10}` + "\n"
@@ -75,6 +73,7 @@ func TestReproReducersTreatSeveralFilesAsOneStream(t *testing.T) {
 		`group_by(.r) | {r: .key, n: count, s: sum(.ms)}`,
 		`sort_by(.ms) | .ms`,
 		`rsort_by(.ms) | limit(1) | .ms`,
+		`reverse | .ms`,
 		`limit(3) | .ms`,
 		`.ms`, // control
 	}
@@ -89,6 +88,21 @@ func TestReproReducersTreatSeveralFilesAsOneStream(t *testing.T) {
 		}
 		if fromFiles != fromStdin {
 			t.Errorf("zj %q:\n  two files:             %q\n  the same bytes on stdin: %q", query, fromFiles, fromStdin)
+		}
+	}
+
+	// Verify multi-file CSVs keep their own header rows (even with reordered columns) and honor --mmap:
+	csv1 := reproWrite(t, dir, "day1.csv", "route,ms\n/a,10\n/b,5\n")
+	csv2 := reproWrite(t, dir, "day2.csv", "ms,route\n20,/a\n15,/b\n")
+	for _, extra := range [][]string{nil, {"--mmap"}} {
+		args := append(append([]string{}, extra...), `group_by(.route) | {r: .key, n: count, s: sum(.ms)}`, csv1, csv2)
+		out, stderr, code := reproCLI("", args...)
+		if code != 0 {
+			t.Fatalf("multi-file CSV %v: exit %d, %s", extra, code, stderr)
+		}
+		const wantCSV = `{"r":"/a","n":2,"s":30}` + "\n" + `{"r":"/b","n":2,"s":20}` + "\n"
+		if out != wantCSV {
+			t.Fatalf("multi-file CSV %v:\ngot:  %q\nwant: %q", extra, out, wantCSV)
 		}
 	}
 }

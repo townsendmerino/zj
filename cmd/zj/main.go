@@ -185,26 +185,51 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return reportErr(stderr, err)
 		}
 		addStats(&totalStats, &st)
+	} else if len(files) == 1 {
+		path := files[0]
+		var st zj.Stats
+		fFmt := format
+		if fFmt == zj.FormatAuto {
+			fFmt = inferFileFormat(path)
+		}
+		opts := append(slicesClone(baseOpts), zj.WithFormat(fFmt), zj.WithStats(&st))
+		if path == "-" {
+			if err := execInterruptibleReader(ctx, stdin, q, bw, opts); err != nil {
+				return reportErr(stderr, err)
+			}
+		} else if err := execOneFile(q, path, bw, opts, maxMem, useMmap); err != nil {
+			_ = bw.Flush()
+			return reportErr(stderr, err)
+		}
+		addStats(&totalStats, &st)
 	} else {
+		lw := &lockedCancelWriter{w: bw}
+		sessOpts := append(slicesClone(baseOpts), zj.WithFormat(format), zj.WithStats(&totalStats))
+		sess := q.NewSession(lw, sessOpts...)
 		for _, path := range files {
-			var st zj.Stats
+			if sess.ReachedLimit() {
+				break
+			}
 			fFmt := format
 			if fFmt == zj.FormatAuto {
 				fFmt = inferFileFormat(path)
 			}
-			opts := append(slicesClone(baseOpts), zj.WithFormat(fFmt), zj.WithStats(&st))
+			fileOpts := []zj.Option{zj.WithFormat(fFmt)}
 			if path == "-" {
-				if err := execInterruptibleReader(ctx, stdin, q, bw, opts); err != nil {
+				if err := execInterruptibleSessionStream(ctx, stdin, sess, lw, fileOpts); err != nil {
+					_ = lw.closeAndFlush()
 					return reportErr(stderr, err)
 				}
-				addStats(&totalStats, &st)
 				continue
 			}
-			if err := execOneFile(q, path, bw, opts, maxMem, useMmap); err != nil {
-				_ = bw.Flush()
+			if err := execOneFileSession(sess, path, fileOpts, maxMem, useMmap); err != nil {
+				_ = lw.closeAndFlush()
 				return reportErr(stderr, err)
 			}
-			addStats(&totalStats, &st)
+		}
+		if err := sess.Finish(); err != nil {
+			_ = lw.closeAndFlush()
+			return reportErr(stderr, err)
 		}
 	}
 
@@ -266,6 +291,48 @@ func execInterruptibleReader(ctx context.Context, r io.Reader, q *zj.Query, bw *
 		_ = lw.closeAndFlush()
 		return ctx.Err()
 	}
+}
+
+func execInterruptibleSessionStream(ctx context.Context, r io.Reader, sess *zj.Session, lw *lockedCancelWriter, opts []zj.Option) error {
+	if r != os.Stdin {
+		return sess.ExecuteStream(r, opts...)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- sess.ExecuteStream(r, opts...)
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		_ = lw.closeAndFlush()
+		return ctx.Err()
+	}
+}
+
+func execOneFileSession(sess *zj.Session, path string, opts []zj.Option, maxMem int64, useMmap bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err == nil && fi.Mode().IsRegular() {
+		sz := fi.Size()
+		if sz == 0 {
+			return sess.ExecuteBytes(nil, opts...)
+		}
+		if useMmap && (maxMem == 0 || sz <= maxMem) {
+			if mapped, unmap, ok := tryMmapFile(f, sz); ok {
+				defer unmap()
+				mOpts := append(slicesClone(opts), zj.WithFaultSafe(true))
+				return sess.ExecuteBytes(mapped, mOpts...)
+			}
+		}
+		return sess.ExecuteReaderAt(f, sz, opts...)
+	}
+	return sess.ExecuteStream(f, opts...)
 }
 
 func execOneFile(q *zj.Query, path string, w io.Writer, opts []zj.Option, maxMem int64, useMmap bool) error {
