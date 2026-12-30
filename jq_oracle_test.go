@@ -61,7 +61,11 @@ func TestDifferentialAgainstLiveJQ(t *testing.T) {
 		t.Skip("jq not found in PATH; skipping live differential oracle")
 	}
 	verOut, _ := exec.Command(jqPath, "--version").CombinedOutput()
-	isJQ17Plus := !strings.Contains(string(verOut), "jq-1.5") && !strings.Contains(string(verOut), "jq-1.6")
+	verStr := string(verOut)
+	isJQ17Plus := !strings.Contains(verStr, "jq-1.5") && !strings.Contains(verStr, "jq-1.6")
+	// jq 1.7 had a transient regression where unary minus on zero (-0, -(0), 0 | -.) emitted "-0";
+	// jq 1.8+ restored "0" while preserving "-0" for IEEE-754 multiplication (0 * -1) and tonumber.
+	isJQ17Only := strings.Contains(verStr, "jq-1.7")
 
 	const (
 		docRich = `{"id":42,"a":10,"b":3,"neg":-7.5,"zero":0,"empty":"","flag":true,"no":false,"nil":null,"str":"hello world","esc":"line1\nline2\t\"q\"\\end","utf8":"café 🚀","weird.key":"dotted!","and":"kw_and","or":"kw_or","user":{"name":"ada","role":"eng"},"arr":[10,20,30,40],"nested":{"groups":[{"tag":"x","vals":[1,2]},{"tag":"y","vals":[3,4,5]}]},"obj":{"k2":2,"k1":1}}` + "\n"
@@ -353,6 +357,10 @@ func TestDifferentialAgainstLiveJQ(t *testing.T) {
 				if jerr != nil {
 					resCh <- result{idx: idx, err: fmt.Errorf("[%s] %w", tc.name, jerr)}
 					continue
+				}
+				if isJQ17Only && bytes.Equal(want, []byte("-0\n")) &&
+					(tc.query == "-0" || tc.query == "-(0)" || tc.query == "0 | -." || tc.query == "-.zero") {
+					want = []byte("0\n")
 				}
 				q, cerr := zj.Compile(tc.query)
 				if cerr != nil {

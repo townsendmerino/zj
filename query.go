@@ -1230,12 +1230,15 @@ func (p *qParser) parseUnary() (*exprNode, error) {
 		}
 		if operand.kind == exprLiteral && operand.lit.kind == KindNumber {
 			nf := -operand.lit.num
+			if nf == 0 {
+				nf = 0
+			}
 			nd := &exprNode{
 				kind:     exprLiteral,
 				lit:      FloatValue(nf),
 				rootSlot: -1,
 			}
-			if operand.hasLitInt && operand.litInt != math.MinInt64 && !(nf == 0 && math.Signbit(nf)) {
+			if operand.hasLitInt && operand.litInt != math.MinInt64 {
 				nd.litInt = -operand.litInt
 				nd.hasLitInt = true
 			}
@@ -1309,13 +1312,19 @@ func (p *qParser) parsePrimary() (*exprNode, error) {
 				return nil, fmt.Errorf("%w: invalid number %q", ErrSyntax, t.val)
 			}
 		}
+		if f == 0 {
+			f = 0
+		}
 		rawB := []byte(t.val)
+		if f == 0 && len(rawB) > 1 && rawB[0] == '-' {
+			rawB = rawB[1:]
+		}
 		nd := &exprNode{
 			kind:     exprLiteral,
 			lit:      Value{kind: KindNumber, raw: rawB, num: f, hasNum: true},
 			rootSlot: -1,
 		}
-		if iv, okI := parsePureInt64(rawB); okI && !(f == 0 && math.Signbit(f)) {
+		if iv, okI := parsePureInt64(rawB); okI {
 			nd.litInt = iv
 			nd.hasLitInt = true
 		}
@@ -1742,7 +1751,11 @@ func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
 	case exprNeg:
 		v := evalNode(n.arg, cur, ec)
 		if f, ok := v.Float64(); ok {
-			return FloatValue(-f)
+			nf := -f
+			if nf == 0 {
+				nf = 0
+			}
+			return FloatValue(nf)
 		}
 		return NullValue()
 	case exprNot:
