@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.2.1] - 2026-12-29
+
+### Correctness, Conformance & Hardening
+- **`jq 1.8+` grammar & semantic parity (`query.go`, `value.go`):** Added `.-1`, `.and-1` / `.or-1` keyword-field subtraction, unary `-` (`exprNeg`) with `jq 1.8+` unary-zero normalization (`-0` / `-(0)` / `0 | -.` -> `0`, preserving `-0` for `0 * -1` and `"-0" | tonumber`), postfix `{a:10}.a-1` / `[10,20][0]-1`, chained `.a[].b[]`, structural composite `==` / `<` (`compareArrays`, `compareObjects` matching `jq` `jv_cmp`), composite `sort_by` / `group_by`, and duplicate-key deduplication in `keys`, `length`, and object `.[]`.
+- **RFC-8259 & RFC-4180 strictness (`parser.go`, `engine.go`, `csv.go`, `cmd/zj`):** Added zero-cost SWAR `hiBits |= w` strict UTF-8 validation, `< 128 B` & `>= 128 B` mismatched-bracket rejection (`[1, 2}`), `1e9999` exponent overflow clamping (`+-math.MaxFloat64`), bare `\r` horizontal whitespace, UTF-8 BOM stripping in `zj.Get` / `zj.Validate`, `maxMultiLineProbeDepth = 1024`, `--strict` CSV quote validation, `WithMaxMemory` enforcement on post-reducer `sort_by`, and silent exit `0` on downstream `EPIPE`.
+- **Standard conformance & live differential-oracle suites:** Added 252 live `jq` differential queries + 4-way engine parity + `FuzzDifferentialEngines` (`jq_oracle_test.go`), 211 `JSONTestSuite` + SIMD/chunk-straddle torture tests (`jsontestsuite_torture_test.go`), all 11 `csv-spectrum` datasets + `FuzzCSVVsEncodingCSV` (`csv_spectrum_test.go`), CLI integration tests (`cmd/zj/main_test.go`), `godoc` testable examples (`example_test.go`), and 4-OS / `386` / `s390x` / fuzz CI checks.
+
 ## [v0.2.0] - 2026-12-29
 
 ### Performance & Memory
