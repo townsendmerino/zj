@@ -115,7 +115,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			maxMem = v
 		default:
-			if strings.HasPrefix(a, "-j") && len(a) > 2 {
+			if strings.HasPrefix(a, "-j") && len(a) > 2 && ((a[2] >= '0' && a[2] <= '9') || a[2] == '-' || a[2] == '+') {
 				v, err := strconv.Atoi(a[2:])
 				if err != nil || v < 1 {
 					fmt.Fprintf(stderr, "zj: invalid worker count %q\n", a[2:])
@@ -410,19 +410,26 @@ func slicesClone(s []zj.Option) []zj.Option {
 	return out
 }
 
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 func isLeadingMinusQuery(a string) bool {
 	if len(a) < 2 || a[0] != '-' {
-		return false
-	}
-	if a[1] == '-' && len(a) > 2 && ((a[2] >= 'a' && a[2] <= 'z') || (a[2] >= 'A' && a[2] <= 'Z')) {
 		return false
 	}
 	switch a[1] {
 	case '.', '(', '[', '$', ' ', '\t', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 		return true
+	case '-':
+		if len(a) > 2 && !isASCIIAlpha(a[2]) {
+			_, err := zj.Compile(a)
+			return err == nil
+		}
+		return false
+	default:
+		return false
 	}
-	_, err := zj.Compile(a)
-	return err == nil
 }
 
 func cleanErrMsg(err error) string {
@@ -481,7 +488,7 @@ Flags:
       --csv              Parse input as RFC-4180 CSV (header row enabled by default)
       --tsv              Parse input as TSV (header row enabled by default)
       --no-header        Treat row 1 of CSV/TSV as data ($1, $2, ...)
-      --strict           Fail on malformed JSON/CSV records instead of skipping
+      --strict           Fail on malformed JSON records or invalid CSV quotes
       --mmap             Use read-only memory mapping for large files (>= 8 MiB)
   -j, --jobs N           Worker goroutines (default GOMAXPROCS)
       --max-memory SIZE  Memory ceiling (e.g. 128M, 1G)

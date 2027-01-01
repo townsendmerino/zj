@@ -141,10 +141,17 @@ func TestReproQueryStartingWithMinusIsNotTakenForAFlag(t *testing.T) {
 	if out, stderr, code := reproCLI(input, "--", "-.a"); out != "-1\n" || code != 0 {
 		t.Fatalf("control: zj -- '-.a' = %q, exit %d, %s; want -1", out, code, stderr)
 	}
-	for _, q := range []string{"-.a", "-1", "-(.a)"} {
-		if out, stderr, code := reproCLI(input, q); out != "-1\n" || code != 0 {
-			t.Errorf("zj %q = %q, exit %d, %s; want -1", q, out, code, strings.TrimSpace(stderr))
+	for _, q := range []string{"-.a", "-1", "-(.a)", "--1", "-(length)"} {
+		want := "-1\n"
+		if q == "--1" {
+			want = "1\n"
 		}
+		if out, stderr, code := reproCLI(input, q); out != want || code != 0 {
+			t.Errorf("zj %q = %q, exit %d, %s; want %q", q, out, code, strings.TrimSpace(stderr), want)
+		}
+	}
+	if out, stderr, code := reproCLI(input, "--.a"); out != "1\n" || code != 0 {
+		t.Errorf("zj '--.a' = %q, exit %d, %s; want \"1\\n\"", out, code, strings.TrimSpace(stderr))
 	}
 	// Leading-minus queries containing 'n', 'r', or 'c' must not mutate -n/-r/-c while probing combined short flags:
 	const multiInput = `{"step_index":0,"count":4}` + "\n" + `{"step_index":2,"count":9}` + "\n"
@@ -161,8 +168,12 @@ func TestReproQueryStartingWithMinusIsNotTakenForAFlag(t *testing.T) {
 	if out, stderr, code := reproCLI("", "-rn", `"hello"`); out != "hello\n" || code != 0 {
 		t.Errorf("zj -rn '\"hello\"' = %q, exit %d, %s; want \"hello\\n\"", out, code, strings.TrimSpace(stderr))
 	}
-	// Mistyped flags must still be reported as unknown flags:
-	for _, badFlag := range []string{"--jsnol", "--null", "-rx", "-x"} {
+	// Mistyped flags (including single-dash words that happen to parse as unary minus on jq builtins/literals!)
+	// must all be rejected with exit 2 and "unknown flag":
+	for _, badFlag := range []string{
+		"--jsnol", "--null", "-rx", "-x",
+		"-null", "-true", "-false", "-type", "-keys", "-not", "-length", "-strict", "-json", "-csv", "-tsv",
+	} {
 		_, stderr, code := reproCLI(input, badFlag)
 		if code != 2 || !strings.Contains(stderr, "unknown flag") {
 			t.Errorf("zj %q: exit %d, stderr %q; want exit 2 with unknown flag", badFlag, code, stderr)
@@ -185,6 +196,46 @@ func TestReproErrorMessagesCarryThePrefixOnce(t *testing.T) {
 		}
 		if strings.Contains(stderr, "zj: zj:") {
 			t.Errorf("zj %q: %s", args, strings.TrimSpace(stderr))
+		}
+	}
+}
+
+func TestAuditCLISingleVsMultiFileQuantileAndSkipParity(t *testing.T) {
+	dir := t.TempDir()
+	var buf strings.Builder
+	for i := range 70000 {
+		buf.WriteString(`{"ms":`)
+		buf.WriteString(strings.TrimSpace(strings.Join([]string{string(rune('0' + (i % 9)))}, "")))
+		buf.WriteString("}\n")
+	}
+	dataPath := reproWrite(t, dir, "data.jsonl", buf.String())
+	emptyPath := reproWrite(t, dir, "empty.jsonl", "")
+
+	singleOut, sErr, sCode := reproCLI("", "-j", "4", "p99(.ms)", dataPath)
+	if sCode != 0 {
+		t.Fatalf("single-file p99 failed: code=%d stderr=%q", sCode, sErr)
+	}
+	multiOut, mErr, mCode := reproCLI("", "-j", "4", "p99(.ms)", dataPath, emptyPath)
+	if mCode != 0 {
+		t.Fatalf("multi-file p99 failed: code=%d stderr=%q", mCode, mErr)
+	}
+	if singleOut != multiOut {
+		t.Fatalf("p99 single-file (%q) != multi-file with empty.jsonl (%q)", singleOut, multiOut)
+	}
+
+	// Verify CLI skipped-record reporting is identical across `count`, `.step`, and `select(.step > 0) | count`
+	// when a malformed token is nested inside an unreferenced object:
+	nestedBad := reproWrite(t, dir, "nested_bad.jsonl",
+		`{"step":1,"nested":{"loss":0.5}}`+"\n"+
+			`{"step":2,"nested":{"loss":NaN}}`+"\n"+
+			`{"step":0,"nested":{"loss":Infinity}}`+"\n")
+	for _, q := range []string{"count", ".step", "select(.step > 0) | count"} {
+		out, stderr, code := reproCLI("", q, nestedBad)
+		if code != 0 || out != "1\n" {
+			t.Fatalf("zj %q on nested_bad.jsonl = %q (code=%d, stderr=%q), want \"1\\n\"", q, out, code, stderr)
+		}
+		if !strings.Contains(stderr, "skipped 2 malformed records") {
+			t.Fatalf("zj %q stderr = %q, want 'skipped 2 malformed records'", q, stderr)
 		}
 	}
 }

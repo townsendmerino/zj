@@ -129,13 +129,16 @@ func (v Value) Int64() (int64, bool) {
 	if v.kind != KindNumber {
 		return 0, false
 	}
-	if v.hasNum && !v.isCSV {
-		if v.num >= -9223372036854775808.0 && v.num < 9223372036854775808.0 {
-			return int64(v.num), true
-		}
-		return 0, false
+	if len(v.raw) > 0 {
+		return parseFastInt(v.raw)
 	}
-	return parseFastInt(v.raw)
+	if v.hasNum && v.num >= -9223372036854775808.0 && v.num < 9223372036854775808.0 {
+		iv := int64(v.num)
+		if float64(iv) == v.num {
+			return iv, true
+		}
+	}
+	return 0, false
 }
 
 // StringBytes appends or returns the unescaped UTF-8 bytes of a KindString value without
@@ -1123,6 +1126,60 @@ func lookupObjectKeyLazy(objBytes []byte, key string) (Value, bool, int, bool) {
 	return MissingValue(), false, len(objBytes), false
 }
 
+func lookupObjectOrdinal(objBytes []byte, idx int) (Value, bool) {
+	if idx < 0 {
+		return MissingValue(), false
+	}
+	pos := skipWS(objBytes, 0)
+	if pos >= len(objBytes) || objBytes[pos] != '{' {
+		return MissingValue(), false
+	}
+	pos = skipWS(objBytes, pos+1)
+	if pos < len(objBytes) && objBytes[pos] == '}' {
+		return MissingValue(), false
+	}
+	cur := 0
+	for pos < len(objBytes) {
+		_, _, nxt, ok := scanString(objBytes, pos)
+		if !ok {
+			return MissingValue(), false
+		}
+		pos = skipWS(objBytes, nxt)
+		if pos >= len(objBytes) || objBytes[pos] != ':' {
+			return MissingValue(), false
+		}
+		pos = skipWS(objBytes, pos+1)
+		if cur == idx {
+			v, isComp, endV, okV := parseAtLazyComposite(objBytes, pos)
+			if !okV {
+				return MissingValue(), false
+			}
+			nxtPos := skipWS(objBytes, endV)
+			if nxtPos >= len(objBytes) || (objBytes[nxtPos] != '}' && objBytes[nxtPos] != ',') {
+				return MissingValue(), false
+			}
+			if isComp && !validCompositeZeroAlloc(v.raw) {
+				return MissingValue(), false
+			}
+			return v, true
+		}
+		endV, okV := skipValueFast(objBytes, pos)
+		if !okV {
+			return MissingValue(), false
+		}
+		cur++
+		pos = skipWS(objBytes, endV)
+		if pos >= len(objBytes) || objBytes[pos] == '}' || objBytes[pos] != ',' {
+			return MissingValue(), false
+		}
+		pos = skipWS(objBytes, pos+1)
+		if pos >= len(objBytes) || objBytes[pos] == '}' {
+			return MissingValue(), false
+		}
+	}
+	return MissingValue(), false
+}
+
 // LookupArrayIndex extracts element idx (supports negative indices from end) from a JSON array view in 0 heap allocs.
 func LookupArrayIndex(arrBytes []byte, idx int) (Value, bool) {
 	v, isComp, ok := lookupArrayIndexLazy(arrBytes, idx)
@@ -1541,16 +1598,40 @@ func GetFloat(jsonBytes []byte, path ...string) (float64, bool) {
 	return v.Float64()
 }
 
-// validCompositeZeroAlloc validates RFC-8259 grammar of b in 0 heap allocations for nesting <= 64.
+// validCompositeZeroAlloc validates RFC-8259 grammar of b in 0 heap allocations for nesting <= 1024.
 func validCompositeZeroAlloc(b []byte) bool {
-	end, ok := validateValueSpan(b, 0, 0)
+	end, ok := validateValueSpan(b, 0)
 	return ok && skipWS(b, end) == len(b)
 }
 
-func validateStringSpan(b []byte, pos int) (int, bool) {
+func scanValidString(b []byte, pos int) (inner []byte, hasEsc bool, next int, ok bool) {
+	start := pos + 1
+	if pos < len(b) && b[pos] == '"' && start+8 <= len(b) {
+		w := binary.LittleEndian.Uint64(b[start:])
+		m := swarNeedEscapeMask(w) | (w & swarHi80)
+		if m != 0 {
+			idx := start + (bits.TrailingZeros64(m) >> 3)
+			if b[idx] == '"' {
+				return b[start:idx], false, idx + 1, true
+			}
+		} else if start+16 <= len(b) {
+			w2 := binary.LittleEndian.Uint64(b[start+8:])
+			m2 := swarNeedEscapeMask(w2) | (w2 & swarHi80)
+			if m2 != 0 {
+				idx := start + 8 + (bits.TrailingZeros64(m2) >> 3)
+				if b[idx] == '"' {
+					return b[start:idx], false, idx + 1, true
+				}
+			}
+		}
+	}
+	return scanValidStringSlow(b, pos)
+}
+
+func scanValidStringSlow(b []byte, pos int) (inner []byte, hasEsc bool, next int, ok bool) {
 	n := len(b)
 	if pos >= n || b[pos] != '"' {
-		return pos, false
+		return nil, false, pos, false
 	}
 	start := pos + 1
 	var hiBits uint64
@@ -1564,175 +1645,574 @@ func validateStringSpan(b []byte, pos int) (int, bool) {
 			continue
 		}
 		tz := bits.TrailingZeros64(m)
-		if tz >= 8 {
-			hiBits |= w & ((uint64(1) << uint(tz&^7)) - 1)
-		}
-		i += tz >> 3
-		c := b[i]
+		idx := i + (tz >> 3)
+		c := b[idx]
 		if c == '"' {
-			if (hiBits&swarHi80) != 0 && !utf8.Valid(b[start:i]) {
-				return i, false
+			if (w & swarHi80) != 0 {
+				if tz >= 8 {
+					hiBits |= w & ((uint64(1) << uint(tz&^7)) - 1)
+				}
 			}
-			return i + 1, true
+			if (hiBits&swarHi80) != 0 && !utf8.Valid(b[start:idx]) {
+				return nil, false, idx, false
+			}
+			return b[start:idx], hasEsc, idx + 1, true
 		}
 		if c < 0x20 {
-			return i, false
+			return nil, false, idx, false
+		}
+		if (w&swarHi80) != 0 && tz >= 8 {
+			hiBits |= w & ((uint64(1) << uint(tz&^7)) - 1)
 		}
 		// c == '\\'
-		i++
+		hasEsc = true
+		i = idx + 1
 		if i >= n {
-			return i, false
+			return nil, false, n, false
 		}
 		switch b[i] {
 		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 			i++
 		case 'u':
 			if i+4 >= n {
-				return i, false
+				return nil, false, n, false
 			}
-			if _, ok := parseHex4(b[i+1 : i+5]); !ok {
-				return i, false
+			if _, okH := parseHex4(b[i+1 : i+5]); !okH {
+				return nil, false, i, false
 			}
 			i += 5
 		default:
-			return i, false
+			return nil, false, i, false
 		}
 	}
 	var tailHi byte
 	for ; i < n; i++ {
 		c := b[i]
 		if c < 0x20 {
-			return i, false
+			return nil, false, i, false
 		}
 		if c == '"' {
 			if ((hiBits&swarHi80)|uint64(tailHi&0x80)) != 0 && !utf8.Valid(b[start:i]) {
-				return i, false
+				return nil, false, i, false
 			}
-			return i + 1, true
+			return b[start:i], hasEsc, i + 1, true
 		}
 		if c == '\\' {
+			hasEsc = true
 			i++
 			if i >= n {
-				return i, false
+				return nil, false, n, false
 			}
 			switch b[i] {
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 			case 'u':
 				if i+4 >= n {
-					return i, false
+					return nil, false, n, false
 				}
-				if _, ok := parseHex4(b[i+1 : i+5]); !ok {
-					return i, false
+				if _, okH := parseHex4(b[i+1 : i+5]); !okH {
+					return nil, false, i, false
 				}
 				i += 4
 			default:
-				return i, false
+				return nil, false, i, false
 			}
 			continue
 		}
 		tailHi |= c
 	}
-	return n, false
+	return nil, false, n, false
 }
 
-func validateValueSpan(b []byte, pos, depth int) (int, bool) {
-	if depth > 64 {
-		endSub, ok := skipValueFast(b, pos)
-		if !ok || !json.Valid(b[pos:endSub]) || !utf8.Valid(b[pos:endSub]) {
-			return pos, false
+func validateStringSpan(b []byte, pos int) (int, bool) {
+	start := pos + 1
+	if pos < len(b) && b[pos] == '"' && start+8 <= len(b) {
+		w := binary.LittleEndian.Uint64(b[start:])
+		m := swarNeedEscapeMask(w) | (w & swarHi80)
+		if m != 0 {
+			idx := start + (bits.TrailingZeros64(m) >> 3)
+			if b[idx] == '"' {
+				return idx + 1, true
+			}
+		} else if start+16 <= len(b) {
+			w2 := binary.LittleEndian.Uint64(b[start+8:])
+			m2 := swarNeedEscapeMask(w2) | (w2 & swarHi80)
+			if m2 != 0 {
+				idx := start + 8 + (bits.TrailingZeros64(m2) >> 3)
+				if b[idx] == '"' {
+					return idx + 1, true
+				}
+			}
 		}
-		return endSub, true
 	}
-	pos = skipWS(b, pos)
-	if pos >= len(b) {
+	_, _, nxt, ok := scanValidStringSlow(b, pos)
+	return nxt, ok
+}
+
+const (
+	valObjKeyOrEnd uint8 = iota
+	valObjKey
+	valArrElemOrEnd
+	valElem
+)
+
+func validateValueSpan(b []byte, pos int) (int, bool) {
+	n := len(b)
+	if pos < n && b[pos] <= ' ' {
+		pos = skipWS(b, pos)
+	}
+	if pos >= n {
 		return pos, false
 	}
+
+	var stack0 uint64
+	depth := 0
+	var state uint8
+
 	switch b[pos] {
 	case '"':
 		return validateStringSpan(b, pos)
 	case '{':
-		pos = skipWS(b, pos+1)
-		if pos < len(b) && b[pos] == '}' {
-			return pos + 1, true
-		}
-		for pos < len(b) {
-			nxt, ok := validateStringSpan(b, pos)
-			if !ok {
-				return nxt, false
-			}
-			pos = skipWS(b, nxt)
-			if pos >= len(b) || b[pos] != ':' {
-				return pos, false
-			}
-			endV, okV := validateValueSpan(b, pos+1, depth+1)
-			if !okV {
-				return endV, false
-			}
-			pos = skipWS(b, endV)
-			if pos >= len(b) {
-				return pos, false
-			}
-			if b[pos] == '}' {
-				return pos + 1, true
-			}
-			if b[pos] != ',' {
-				return pos, false
-			}
-			pos = skipWS(b, pos+1)
-			if pos >= len(b) || b[pos] == '}' {
-				return pos, false
-			}
-		}
-		return len(b), false
+		stack0 = 1
+		depth = 1
+		pos++
+		state = valObjKeyOrEnd
 	case '[':
-		pos = skipWS(b, pos+1)
-		if pos < len(b) && b[pos] == ']' {
-			return pos + 1, true
-		}
-		for pos < len(b) {
-			endV, okV := validateValueSpan(b, pos, depth+1)
-			if !okV {
-				return endV, false
-			}
-			pos = skipWS(b, endV)
-			if pos >= len(b) {
-				return pos, false
-			}
-			if b[pos] == ']' {
-				return pos + 1, true
-			}
-			if b[pos] != ',' {
-				return pos, false
-			}
-			pos = skipWS(b, pos+1)
-			if pos >= len(b) || b[pos] == ']' {
-				return pos, false
-			}
-		}
-		return len(b), false
+		stack0 = 0
+		depth = 1
+		pos++
+		state = valArrElemOrEnd
 	case 't':
-		if pos+4 <= len(b) && string(b[pos:pos+4]) == "true" && isJSONTerm(b, pos+4) {
+		if pos+4 <= n && string(b[pos:pos+4]) == "true" && isJSONTerm(b, pos+4) {
 			return pos + 4, true
 		}
 		return pos, false
 	case 'f':
-		if pos+5 <= len(b) && string(b[pos:pos+5]) == "false" && isJSONTerm(b, pos+5) {
+		if pos+5 <= n && string(b[pos:pos+5]) == "false" && isJSONTerm(b, pos+5) {
 			return pos + 5, true
 		}
 		return pos, false
 	case 'n':
-		if pos+4 <= len(b) && string(b[pos:pos+4]) == "null" && isJSONTerm(b, pos+4) {
+		if pos+4 <= n && string(b[pos:pos+4]) == "null" && isJSONTerm(b, pos+4) {
 			return pos + 4, true
 		}
 		return pos, false
 	default:
 		return scanJSONNumberEnd(b, pos)
 	}
+
+	for {
+		switch state {
+		case valObjKeyOrEnd:
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n {
+				return n, false
+			}
+			if b[pos] == '}' {
+				depth--
+				pos++
+				if depth == 0 {
+					return pos, true
+				}
+				goto afterValue
+			}
+			fallthrough
+
+		case valObjKey:
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n || b[pos] != '"' {
+				return pos, false
+			}
+			{
+				i := pos + 1
+				doneKey := false
+				for i+8 <= n {
+					w := binary.LittleEndian.Uint64(b[i:])
+					m := swarNeedEscapeMask(w) | (w & swarHi80)
+					if m == 0 {
+						i += 8
+						continue
+					}
+					idx := i + (bits.TrailingZeros64(m) >> 3)
+					if b[idx] == '"' {
+						pos = idx + 1
+						doneKey = true
+					}
+					break
+				}
+				if !doneKey {
+					nxt, ok := validateStringSpan(b, pos)
+					if !ok {
+						return nxt, false
+					}
+					pos = nxt
+				}
+			}
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n || b[pos] != ':' {
+				return pos, false
+			}
+			pos++
+			state = valElem
+			continue
+
+		case valArrElemOrEnd:
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n {
+				return n, false
+			}
+			if b[pos] == ']' {
+				depth--
+				pos++
+				if depth == 0 {
+					return pos, true
+				}
+				goto afterValue
+			}
+			fallthrough
+
+		case valElem:
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n {
+				return n, false
+			}
+			switch b[pos] {
+			case '"':
+				i := pos + 1
+				doneStr := false
+				for i+8 <= n {
+					w := binary.LittleEndian.Uint64(b[i:])
+					m := swarNeedEscapeMask(w) | (w & swarHi80)
+					if m == 0 {
+						i += 8
+						continue
+					}
+					idx := i + (bits.TrailingZeros64(m) >> 3)
+					if b[idx] == '"' {
+						pos = idx + 1
+						doneStr = true
+					}
+					break
+				}
+				if !doneStr {
+					nxt, ok := validateStringSpan(b, pos)
+					if !ok {
+						return nxt, false
+					}
+					pos = nxt
+				}
+			case '{':
+				if depth >= 64 {
+					endSub, ok := validateDeepValueSpan(b, pos)
+					if !ok {
+						return pos, false
+					}
+					pos = endSub
+					goto afterValue
+				}
+				stack0 |= uint64(1) << uint(depth)
+				depth++
+				pos++
+				state = valObjKeyOrEnd
+				continue
+			case '[':
+				if depth >= 64 {
+					endSub, ok := validateDeepValueSpan(b, pos)
+					if !ok {
+						return pos, false
+					}
+					pos = endSub
+					goto afterValue
+				}
+				stack0 &^= uint64(1) << uint(depth)
+				depth++
+				pos++
+				state = valArrElemOrEnd
+				continue
+			case 't':
+				if pos+4 > n || string(b[pos:pos+4]) != "true" || !isJSONTerm(b, pos+4) {
+					return pos, false
+				}
+				pos += 4
+			case 'f':
+				if pos+5 > n || string(b[pos:pos+5]) != "false" || !isJSONTerm(b, pos+5) {
+					return pos, false
+				}
+				pos += 5
+			case 'n':
+				if pos+4 > n || string(b[pos:pos+4]) != "null" || !isJSONTerm(b, pos+4) {
+					return pos, false
+				}
+				pos += 4
+			default:
+				endN, okN := scanJSONNumberEnd(b, pos)
+				if !okN {
+					return pos, false
+				}
+				pos = endN
+			}
+		}
+
+	afterValue:
+		for {
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n {
+				return n, false
+			}
+			if (stack0 & (uint64(1) << uint(depth-1))) != 0 {
+				if b[pos] == ',' {
+					pos++
+					state = valObjKey
+					break
+				}
+				if b[pos] == '}' {
+					depth--
+					pos++
+					if depth == 0 {
+						return pos, true
+					}
+					continue
+				}
+				return pos, false
+			}
+			if b[pos] == ',' {
+				pos++
+				state = valElem
+				break
+			}
+			if b[pos] == ']' {
+				depth--
+				pos++
+				if depth == 0 {
+					return pos, true
+				}
+				continue
+			}
+			return pos, false
+		}
+	}
+}
+
+func validateDeepValueSpan(b []byte, pos int) (int, bool) {
+	n := len(b)
+	var extStack [16]uint64
+	depth := 1
+	var state uint8
+	if b[pos] == '{' {
+		extStack[0] = 1
+		state = valObjKeyOrEnd
+	} else {
+		state = valArrElemOrEnd
+	}
+	pos++
+	for {
+		switch state {
+		case valObjKeyOrEnd:
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n {
+				return n, false
+			}
+			if b[pos] == '}' {
+				depth--
+				pos++
+				if depth == 0 {
+					return pos, true
+				}
+				goto afterDeepValue
+			}
+			fallthrough
+		case valObjKey:
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n || b[pos] != '"' {
+				return pos, false
+			}
+			{
+				i := pos + 1
+				doneKey := false
+				for i+8 <= n {
+					w := binary.LittleEndian.Uint64(b[i:])
+					m := swarNeedEscapeMask(w) | (w & swarHi80)
+					if m == 0 {
+						i += 8
+						continue
+					}
+					idx := i + (bits.TrailingZeros64(m) >> 3)
+					if b[idx] == '"' {
+						pos = idx + 1
+						doneKey = true
+					}
+					break
+				}
+				if !doneKey {
+					nxt, ok := validateStringSpan(b, pos)
+					if !ok {
+						return nxt, false
+					}
+					pos = nxt
+				}
+			}
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n || b[pos] != ':' {
+				return pos, false
+			}
+			pos++
+			state = valElem
+			continue
+		case valArrElemOrEnd:
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n {
+				return n, false
+			}
+			if b[pos] == ']' {
+				depth--
+				pos++
+				if depth == 0 {
+					return pos, true
+				}
+				goto afterDeepValue
+			}
+			fallthrough
+		case valElem:
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n {
+				return n, false
+			}
+			switch b[pos] {
+			case '"':
+				i := pos + 1
+				doneStr := false
+				for i+8 <= n {
+					w := binary.LittleEndian.Uint64(b[i:])
+					m := swarNeedEscapeMask(w) | (w & swarHi80)
+					if m == 0 {
+						i += 8
+						continue
+					}
+					idx := i + (bits.TrailingZeros64(m) >> 3)
+					if b[idx] == '"' {
+						pos = idx + 1
+						doneStr = true
+					}
+					break
+				}
+				if !doneStr {
+					nxt, ok := validateStringSpan(b, pos)
+					if !ok {
+						return nxt, false
+					}
+					pos = nxt
+				}
+			case '{', '[':
+				if depth >= 1024 {
+					endSub, ok := skipValueFast(b, pos)
+					if !ok || !json.Valid(b[pos:endSub]) || !utf8.Valid(b[pos:endSub]) {
+						return pos, false
+					}
+					pos = endSub
+					goto afterDeepValue
+				}
+				du := uint(depth)
+				if b[pos] == '{' {
+					extStack[du>>6] |= uint64(1) << (du & 63)
+					state = valObjKeyOrEnd
+				} else {
+					extStack[du>>6] &^= uint64(1) << (du & 63)
+					state = valArrElemOrEnd
+				}
+				depth++
+				pos++
+				continue
+			case 't':
+				if pos+4 > n || string(b[pos:pos+4]) != "true" || !isJSONTerm(b, pos+4) {
+					return pos, false
+				}
+				pos += 4
+			case 'f':
+				if pos+5 > n || string(b[pos:pos+5]) != "false" || !isJSONTerm(b, pos+5) {
+					return pos, false
+				}
+				pos += 5
+			case 'n':
+				if pos+4 > n || string(b[pos:pos+4]) != "null" || !isJSONTerm(b, pos+4) {
+					return pos, false
+				}
+				pos += 4
+			default:
+				endN, okN := scanJSONNumberEnd(b, pos)
+				if !okN {
+					return pos, false
+				}
+				pos = endN
+			}
+		}
+
+	afterDeepValue:
+		for {
+			if pos < n && b[pos] <= ' ' {
+				pos = skipWS(b, pos)
+			}
+			if pos >= n {
+				return n, false
+			}
+			du := uint(depth - 1)
+			if (extStack[du>>6] & (uint64(1) << (du & 63))) != 0 {
+				if b[pos] == ',' {
+					pos++
+					state = valObjKey
+					break
+				}
+				if b[pos] == '}' {
+					depth--
+					pos++
+					if depth == 0 {
+						return pos, true
+					}
+					continue
+				}
+				return pos, false
+			}
+			if b[pos] == ',' {
+				pos++
+				state = valElem
+				break
+			}
+			if b[pos] == ']' {
+				depth--
+				pos++
+				if depth == 0 {
+					return pos, true
+				}
+				continue
+			}
+			return pos, false
+		}
+	}
 }
 
 // Validate checks full RFC-8259 validity (including strict UTF-8 and optional leading UTF-8 BOM) of jsonBytes.
 func Validate(jsonBytes []byte) bool {
 	jsonBytes = stripUTF8BOM(jsonBytes)
-	end, ok := validateValueSpan(jsonBytes, 0, 0)
+	end, ok := validateValueSpan(jsonBytes, 0)
 	return ok && skipWS(jsonBytes, end) == len(jsonBytes)
 }

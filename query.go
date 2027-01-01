@@ -1554,6 +1554,7 @@ func (p *qParser) parseArrayExpr() (*exprNode, error) {
 
 type evalCtx struct {
 	rootSlots    [64]Value
+	rowCols      [64]Value
 	rootSeenMask uint64
 	hasRootSlots bool
 	csvCols      []Value
@@ -1809,7 +1810,24 @@ func evalNode(n *exprNode, cur Value, ec *evalCtx) Value {
 		}
 		for i := startIdx; i < len(n.steps); i++ {
 			st := n.steps[i]
-			if st.isIndex {
+			if st.col1 > 0 {
+				ord := st.col1 - 1
+				if v.kind == KindArray {
+					nxt, ok := LookupArrayIndex(v.raw, ord)
+					if !ok {
+						return MissingValue()
+					}
+					v = nxt
+				} else if v.kind == KindObject {
+					nxt, ok := lookupObjectOrdinal(v.raw, ord)
+					if !ok {
+						return MissingValue()
+					}
+					v = nxt
+				} else {
+					return MissingValue()
+				}
+			} else if st.isIndex {
 				if v.kind != KindArray {
 					return MissingValue()
 				}

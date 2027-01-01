@@ -142,7 +142,7 @@ Flags:
       --csv              Parse input as RFC-4180 CSV (header row enabled by default)
       --tsv              Parse input as TSV (header row enabled by default)
       --no-header        Treat row 1 of CSV/TSV as data ($1, $2, ...)
-      --strict           Fail on malformed JSON/CSV records instead of skipping
+      --strict           Fail on malformed JSON records or invalid CSV quotes
       --mmap             Use read-only memory mapping for large files (>= 8 MiB)
   -j, --jobs N           Worker goroutines (default GOMAXPROCS)
       --max-memory SIZE  Memory ceiling (e.g. 128M, 1G)
@@ -165,9 +165,9 @@ zj --csv 'select(.status >= 500) | group_by(.route) | {route: .key, n: count, su
 
 When multiple input files are passed, `zj` evaluates the pipeline once across the combined record stream (each CSV or TSV file keeps its own header row), inferring `.jsonl` / `.ndjson`, `.csv`, and `.tsv` formats from file extensions when no explicit format flag is set.
 
-In CSV and TSV inputs, a cell whose text is a valid RFC 8259 JSON number (for example `42`, `-0.5`, or `1e3`, but not `08123`, `+1`, or `NaN`) is read as a number across all query stages; every other cell is a string.
+In CSV and TSV inputs, a cell whose text is a valid RFC 8259 JSON number (for example `42`, `-0.5`, or `1e3`, but not `08123`, `+1`, or `NaN`) is read as a number across all query stages; every other cell is a string. Unclosed or stray CSV quotes are read permissively by default and rejected under `--strict` (or `zj.WithStrict(true)`).
 
-In JSON and JSONL inputs, `zj` enforces strict RFC 8259 syntax: non-standard number spellings such as `NaN`, `Infinity`, `-Infinity`, leading zeros (`01`), leading plus signs (`+1`), and bare leading or trailing decimal points (`.5`, `1.`) count as malformed. By default, malformed records are skipped (blank lines are ignored) and `zj` reports the skipped count on standard error and in `--stats`; pass `--strict` (or `zj.WithStrict(true)`) to stop with an error on the first malformed record.
+In JSON and JSONL inputs, `zj` enforces strict RFC 8259 syntax: non-standard number spellings such as `NaN`, `Infinity`, `-Infinity`, leading zeros (`01`), leading plus signs (`+1`), and bare leading or trailing decimal points (`.5`, `1.`) count as malformed. By default, malformed JSON records are skipped (blank lines are ignored) and `zj` reports the skipped count on standard error and in `--stats`; pass `--strict` (or `zj.WithStrict(true)`) to stop with an error on the first malformed record.
 
 Quantile aggregations (`p50`–`p99`) are exact up to 65,536 numeric values per group (or overall for ungrouped queries); above 65,536 values per group, quantiles are estimates from a deterministic 65,536-value reservoir sample.
 
@@ -175,9 +175,10 @@ Quantile aggregations (`p50`–`p99`) are exact up to 65,536 numeric values per 
 
 ## Differences from `jq`
 
-- **Type errors yield `null`:** Applying a field lookup, arithmetic operator, or built-in to an incompatible type returns `null` rather than aborting execution with an error.
+- **Stream reducers operate directly without `-s`:** `count`, `sum`, `avg`, `min`, `max`, `p50`–`p99`, `group_by(f)`, `sort_by(f)`, `rsort_by(f)`, `reverse`, and 1-arg `limit(N)` operate directly as stream reducers across input records without slurping the stream (`jq -s`).
+- **Incompatible types do not abort execution:** `has`, `contains`, `startswith`, and `endswith` return `false` on incompatible types and `.[]` emits no outputs on non-iterables, while other incompatible field/index lookups, arithmetic operators, or built-ins return `null` rather than aborting with an error.
 - **Numbers keep their source spelling:** Unmodified numbers retain their input token representation (`1e3` stays `1e3`, and `1e-2 | tostring` yields `"1e-2"`), so output matches `jq` byte for byte only when number spellings match.
-- **Identity `.` passes records through as written:** On JSON and JSONL inputs, `.` emits each valid record verbatim without reformatting or deduplicating duplicate object keys.
+- **Identity `.` compacts unquoted whitespace while preserving token layout:** On JSON and JSONL inputs, `.` emits valid records with unquoted whitespace compacted (or indented when `WithCompact(false)` is set) while preserving object key order, duplicate keys, number spellings, and string escapes.
 - **Strict RFC 8259 input syntax:** Non-standard number literals that `jq` accepts (`NaN`, `Infinity`, `-Infinity`, `01`, `+1`, `.5`, `1.`) are treated as malformed records (skipped with a count on standard error by default, or rejected under `--strict`).
 
 ---

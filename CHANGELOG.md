@@ -2,12 +2,12 @@
 
 ## [v0.2.2] - 2026-12-30
 
-- Inspect subsequent lines during format auto-detection before choosing CSV or TSV so JSONL inputs starting mid-record or below a banner line are read as JSONL, and select JSONL for `.jsonl` and `.ndjson` file names.
-- Type CSV and TSV cells whose text is a valid RFC 8259 JSON number as numbers across all query stages, and treat all other cells as strings.
-- Evaluate multiple input files as a single combined record stream (with `zj.Session` in the library) while keeping each CSV or TSV file's own header row.
-- Count skipped malformed records in `zj.Stats.RecordsSkipped`, include the skipped count in `--stats`, and report non-zero skips on standard error.
-- Make parallel `sum`, `avg`, and quantile aggregations repeatable across runs and independent of `-j`, and document the 65,536-value quantile sample threshold.
-- Accept leading-minus queries such as `-.a` without `--`, print the `zj:` prefix once in error messages, and document differences from `jq` in the README.
+- Inspect subsequent lines during format auto-detection before choosing CSV or TSV so JSONL inputs starting mid-record or below a banner line are read as JSONL without misclassifying tab-delimited rows, and select JSONL for `.jsonl` and `.ndjson` file names.
+- Type CSV and TSV cells whose text is a valid RFC 8259 JSON number as numbers and resolve positional columns (`$1`, `$2`, ...) consistently across all query stages; treat all other cells as strings.
+- Evaluate multiple input files as a single combined record stream (with `zj.Session` in the library) while keeping each CSV or TSV file's own header row and enforcing `WithMaxMemory` across session arenas.
+- Count skipped malformed records consistently across query shapes in `zj.Stats.RecordsSkipped`, include the skipped count in `--stats`, and report non-zero skips on standard error.
+- Make parallel `sum`, `avg`, and quantile aggregations repeatable across runs and independent of `-j`, unify single-file and multi-file quantile merging, and document the 65,536-value quantile sample threshold.
+- Accept leading-minus queries such as `-.a` without `--` while rejecting mistyped flags, print the `zj:` prefix once in error messages, and document differences from `jq` in the README.
 - Skip unreferenced CSV and TSV columns, prune filtered rows before scanning trailing columns, recycle low-cardinality `group_by` bucket tables across deterministic aggregation shards, and read absorbed final `pread` tail slivers through end-of-file.
 
 ## [v0.2.1] - 2026-12-29
