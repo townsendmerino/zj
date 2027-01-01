@@ -125,20 +125,33 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				continue
 			}
 			if len(a) > 2 && a[0] == '-' && a[1] != '-' {
+				var wantRaw, wantCompact, wantNull bool
 				okCombined := true
 				for _, ch := range a[1:] {
 					switch ch {
 					case 'r':
-						rawOut = true
+						wantRaw = true
 					case 'c':
-						compact = true
+						wantCompact = true
 					case 'n':
-						nullInput = true
+						wantNull = true
 					default:
 						okCombined = false
 					}
+					if !okCombined {
+						break
+					}
 				}
 				if okCombined {
+					if wantRaw {
+						rawOut = true
+					}
+					if wantCompact {
+						compact = true
+					}
+					if wantNull {
+						nullInput = true
+					}
 					continue
 				}
 			}

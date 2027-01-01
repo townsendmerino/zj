@@ -146,6 +146,21 @@ func TestReproQueryStartingWithMinusIsNotTakenForAFlag(t *testing.T) {
 			t.Errorf("zj %q = %q, exit %d, %s; want -1", q, out, code, strings.TrimSpace(stderr))
 		}
 	}
+	// Leading-minus queries containing 'n', 'r', or 'c' must not mutate -n/-r/-c while probing combined short flags:
+	const multiInput = `{"step_index":0,"count":4}` + "\n" + `{"step_index":2,"count":9}` + "\n"
+	if out, stderr, code := reproCLI(multiInput, "-.step_index"); out != "0\n-2\n" || code != 0 {
+		t.Errorf("zj '-.step_index' = %q, exit %d, %s; want \"0\\n-2\\n\" (must not set -n)", out, code, strings.TrimSpace(stderr))
+	}
+	if out, stderr, code := reproCLI(multiInput, "-(.count + 1)"); out != "-5\n-10\n" || code != 0 {
+		t.Errorf("zj '-(.count + 1)' = %q, exit %d, %s; want \"-5\\n-10\\n\"", out, code, strings.TrimSpace(stderr))
+	}
+	if out, stderr, code := reproCLI(multiInput, `-.missing // "raw_str"`); out != "\"raw_str\"\n\"raw_str\"\n" || code != 0 {
+		t.Errorf("zj '-.missing // \"raw_str\"' = %q, exit %d, %s; want quoted JSON strings (must not set -r)", out, code, strings.TrimSpace(stderr))
+	}
+	// Real combined short flags (-rn, -rc) must continue to take effect:
+	if out, stderr, code := reproCLI("", "-rn", `"hello"`); out != "hello\n" || code != 0 {
+		t.Errorf("zj -rn '\"hello\"' = %q, exit %d, %s; want \"hello\\n\"", out, code, strings.TrimSpace(stderr))
+	}
 	// Mistyped flags must still be reported as unknown flags:
 	for _, badFlag := range []string{"--jsnol", "--null", "-rx", "-x"} {
 		_, stderr, code := reproCLI(input, badFlag)
